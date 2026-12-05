@@ -28,3 +28,11 @@
 [2026-12-05 13:48] MEDIUM | dotnet nuget add source https://api.nuget.org/v3/index.json -n nuget.org | razao: restore do CompanionAgent/CompanionAgent.Tests falhava com NU1100 (nenhuma fonte nuget configurada na maquina), apesar de internet ok (HTTP 200 pro endpoint)
 [2026-12-05 13:48] MEDIUM | edicao CompanionAgent/CompanionAgent.csproj (add OutputType=Library) | razao: Sdk.Worker usa OutputType=Exe por padrao (exige Main), mas Task 4 do plano explicitamente nao inclui Program.cs/Worker.cs (Tasks 5-6) -- sem isso o build falhava com CS5001
 [2026-12-05 13:48] MEDIUM | edicao CompanionAgent.Tests/CompanionAgent.Tests.csproj (add ImplicitUsings=enable) | razao: teste dado no plano usa Path/Guid/File sem using explicito, exige ImplicitUsings pra compilar
+[2026-12-05 13:49] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 13:51] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 13:52] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 13:55] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 13:56] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 13:57] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 13:59] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 14:00] MEDIUM | edicao CompanionAgent/CompanionAgent.csproj (add PackageReference Microsoft.Extensions.Http 9.0.0) | razao: Program.cs (Task 6, dado verbatim no plano) usa builder.Services.AddHttpClient<T>, extension method que vive no pacote Microsoft.Extensions.Http -- nao referenciado nem transitivamente, build falhava com CS1061. Gap do proprio plano, nao erro de implementacao; confirmado pelo coordenador antes de aplicar.
