@@ -11,7 +11,13 @@ builder.Services.AddHttpClient<HeartbeatClient>((sp, client) =>
 
 builder.Services.AddSingleton(sp =>
 {
-    var httpClient = sp.GetRequiredService<HttpClient>();
+    // AddHttpClient<HeartbeatClient>() acima registra um HttpClient NOMEADO
+    // (nome = nameof(HeartbeatClient)) com BaseAddress configurado. Pegar
+    // sp.GetRequiredService<HttpClient>() direto resolve um HttpClient SEM
+    // nome, sem BaseAddress nenhum — bug real encontrado na revisão final:
+    // toda chamada a SendAsync lançava InvalidOperationException ("BaseAddress
+    // must be set"), o agent nunca conseguia reportar heartbeat de verdade.
+    var httpClient = sp.GetRequiredService<IHttpClientFactory>().CreateClient(nameof(HeartbeatClient));
     var apiToken = Environment.GetEnvironmentVariable("COMPANIONAGENT_APITOKEN")
         ?? builder.Configuration["CompanionAgent:ApiToken"]
         ?? throw new InvalidOperationException("ApiToken não configurado");

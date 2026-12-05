@@ -36,3 +36,6 @@
 [2026-12-05 13:57] verify-gate OK | projeto: /f/RichClub/ipban-saas
 [2026-12-05 13:59] verify-gate OK | projeto: /f/RichClub/ipban-saas
 [2026-12-05 14:00] MEDIUM | edicao CompanionAgent/CompanionAgent.csproj (add PackageReference Microsoft.Extensions.Http 9.0.0) | razao: Program.cs (Task 6, dado verbatim no plano) usa builder.Services.AddHttpClient<T>, extension method que vive no pacote Microsoft.Extensions.Http -- nao referenciado nem transitivamente, build falhava com CS1061. Gap do proprio plano, nao erro de implementacao; confirmado pelo coordenador antes de aplicar.
+[2026-12-05 14:02] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 14:04] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 14:06] verify-gate OK | projeto: /f/RichClub/ipban-saas
