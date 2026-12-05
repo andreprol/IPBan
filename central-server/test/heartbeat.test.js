@@ -78,3 +78,17 @@ test('erro no meio do heartbeat retorna 500 via error middleware, sem vazar deta
   expect(res.status).toBe(500);
   expect(res.body).toEqual({ error: 'internal error' });
 });
+
+test('erro de banco em machineAuth também cai no error middleware (500)', async () => {
+  const spy = jest.spyOn(pool, 'query').mockRejectedValueOnce(new Error('db down'));
+
+  const res = await request(app)
+    .post('/api/heartbeat')
+    .set('Authorization', `Bearer ${apiToken}`)
+    .send({ events: [] });
+
+  expect(res.status).toBe(500);
+  expect(res.body).toEqual({ error: 'internal error' });
+
+  spy.mockRestore();
+});
