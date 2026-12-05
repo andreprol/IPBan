@@ -63,3 +63,18 @@ test('aceita eventos de ban e devolve comandos pendentes', async () => {
   );
   expect(stored.rows.map((r) => r.ip_address)).toContain('9.9.9.9');
 });
+
+test('erro no meio do heartbeat retorna 500 via error middleware, sem vazar detalhes', async () => {
+  const res = await request(app)
+    .post('/api/heartbeat')
+    .set('Authorization', `Bearer ${apiToken}`)
+    .send({
+      events: [
+        // banned_at é NOT NULL no schema — omiti-lo força erro no INSERT
+        { ip_address: '8.8.8.8', reason: 'auto' },
+      ],
+    });
+
+  expect(res.status).toBe(500);
+  expect(res.body).toEqual({ error: 'internal error' });
+});
