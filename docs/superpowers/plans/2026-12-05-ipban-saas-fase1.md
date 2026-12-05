@@ -883,7 +883,11 @@ builder.Services.AddHttpClient<HeartbeatClient>((sp, client) =>
 
 builder.Services.AddSingleton(sp =>
 {
-    var httpClient = sp.GetRequiredService<HttpClient>();
+    // sp.GetRequiredService<HttpClient>() (sem nome) resolve um client DIFERENTE do que
+    // AddHttpClient<HeartbeatClient>() registrou com BaseAddress — bug real achado na revisão
+    // holística final, reproduzido ao vivo (toda chamada lançava InvalidOperationException).
+    // Usar o client NOMEADO via IHttpClientFactory:
+    var httpClient = sp.GetRequiredService<IHttpClientFactory>().CreateClient(nameof(HeartbeatClient));
     var apiToken = Environment.GetEnvironmentVariable("COMPANIONAGENT_APITOKEN")
         ?? builder.Configuration["CompanionAgent:ApiToken"]
         ?? throw new InvalidOperationException("ApiToken não configurado");
@@ -926,6 +930,13 @@ Expected: `Passed! - Failed: 0, Passed: 4`
 git add CompanionAgent/Worker.cs CompanionAgent/Program.cs CompanionAgent/appsettings.json
 git commit -m "feat(companion-agent): loop principal do Worker (heartbeat + aplicação de comandos)"
 ```
+
+- [x] **Step 7a: Round-trip real local (feito nesta sessão, 05/12/2026)** — central-server real
+  (Postgres real) + CompanionAgent real (ipban.sqlite fake com 1 ban real) rodando fora de
+  qualquer mock, em `localhost`: heartbeat 200, ban reportado e persistido em `ban_event`,
+  `last_heartbeat_at` atualizado, 4 heartbeats consecutivos sem exceção. Confirma que o fix do DI
+  (acima) resolve o bug de verdade, não só no `dotnet build`. Isso NÃO substitui o Step 7 abaixo
+  (máquina BOH real, IPBan de verdade, comando de unban de ponta a ponta) — ainda pendente.
 
 - [ ] **Step 7: Validação fim-a-fim numa máquina real (BOH-first, igual ao padrão do Delirio Manager)**
 
