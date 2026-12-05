@@ -39,8 +39,16 @@ public class Worker(
                     {
                         commandApplier.ApplyBan(command.IpAddress);
                     }
+                    else
+                    {
+                        logger.LogWarning("comando de tipo desconhecido recebido: {Type} / {Ip}", command.Type, command.IpAddress);
+                    }
                 }
 
+                // Se SendAsync ou ApplyBan/ApplyUnban falhar, o catch abaixo captura antes de
+                // chegar aqui e o cursor não avança — os mesmos bans são reenviados no próximo
+                // heartbeat. Seguro por design: ban_event (central-server) não tem constraint de
+                // unicidade, então reenvio só cria linhas duplicadas, não corrompe estado.
                 if (newBans.Count > 0)
                 {
                     _cursor = newBans.Max(b => b.BanDateUnix);
@@ -53,6 +61,10 @@ public class Worker(
             }
             catch (Exception ex)
             {
+                // Limitação conhecida da Fase 1: um 401/403 persistente (token revogado/errado)
+                // cai aqui e fica tentando de novo a cada intervalo, pra sempre, sem escalonar —
+                // não existe infra de alerta ainda. Aceito por agora; revisitar se causar
+                // confusão real (ex: máquina "muda" sem ninguém notar).
                 logger.LogError(ex, "falha no heartbeat — IPBan continua protegendo local independente disso");
             }
 
