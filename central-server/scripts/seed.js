@@ -45,11 +45,11 @@ async function seed() {
 
 if (require.main === module) {
   seed()
-    .then(() => pool.end())
     .catch((err) => {
       console.error(err);
-      process.exit(1);
-    });
+      process.exitCode = 1;
+    })
+    .finally(() => pool.end());
 }
 
 module.exports = { seed };
