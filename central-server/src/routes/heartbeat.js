@@ -5,11 +5,12 @@ const { machineAuth } = require('../auth/machineAuth');
 const router = express.Router();
 
 router.post('/', machineAuth, async (req, res, next) => {
-  const { events = [] } = req.body;
   const machineId = req.machineId;
 
-  const client = await pool.connect();
+  let client;
   try {
+    const { events = [] } = req.body || {};
+    client = await pool.connect();
     await client.query('BEGIN');
 
     for (const event of events) {
@@ -32,6 +33,10 @@ router.post('/', machineAuth, async (req, res, next) => {
     );
 
     if (pending.rows.length > 0) {
+      // Tradeoff aceito pra Fase 1: marcamos 'applied' já ao devolver no heartbeat,
+      // sem esperar ack do agent. Se o agent não conseguir aplicar de fato, isso
+      // aparece como divergência (novo ban/estado) no próximo heartbeat, não como
+      // erro imediato. Revisitar se causar confusão no uso real (ver plano Task 2).
       await client.query(
         `UPDATE command SET status = 'applied', applied_at = now()
          WHERE id = ANY($1::int[])`,
@@ -45,10 +50,14 @@ router.post('/', machineAuth, async (req, res, next) => {
       commands: pending.rows.map((r) => ({ type: r.type, ip_address: r.ip_address })),
     });
   } catch (err) {
-    await client.query('ROLLBACK');
+    if (client) {
+      await client.query('ROLLBACK');
+    }
     next(err);
   } finally {
-    client.release();
+    if (client) {
+      client.release();
+    }
   }
 });
 
