@@ -16,3 +16,4 @@ report/
 PublishProfiles/
 launchSettings.json
 .superpowers/
+node_modules/
