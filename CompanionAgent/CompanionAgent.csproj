@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk.Worker">
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>CompanionAgent</RootNamespace>
+    <!-- Sdk.Worker defaults to OutputType=Exe (needs a Main). Task 4 adds only BanWatcher,
+         no Program.cs/Worker.cs yet (those land in Tasks 5 e 6): Library keeps this project
+         buildable as a referenced class library until the host entry point is added. -->
+    <OutputType>Library</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="9.0.0" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="9.0.0" />
+  </ItemGroup>
+</Project>

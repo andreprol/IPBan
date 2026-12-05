@@ -1,0 +1,30 @@
+[2026-12-05 11:50] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 11:53] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 12:13] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 12:15] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 12:21] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 12:30] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 12:34] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 12:37] MEDIUM | npm install (central-server) | razao: instalar dependencias (express, pg, jest, supertest) do projeto central-server
+[2026-12-05 12:43] MEDIUM | winget install PostgreSQL.PostgreSQL.16 --silent | razão: nenhum Postgres local reachable, necessário pra validar migration/testes do central-server (Task 1 do plano Fase 1)
+[2026-12-05 12:43] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 12:48] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 12:50] MEDIUM | edicao .gitignore (add node_modules/) | razao: evitar commit acidental de node_modules do central-server
+[2026-12-05 12:51] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 12:52] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 12:54] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 13:01] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 13:03] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 13:05] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 13:07] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 13:11] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 13:13] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 13:14] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 13:15] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 13:16] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 13:23] MEDIUM | winget install Microsoft.DotNet.SDK.9 --silent | razão: necessário pra buildar/testar o Companion Agent C# (Tasks 4-6 do plano Fase 1)
+[2026-12-05 13:23] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 13:42] verify-gate OK | projeto: /f/RichClub/ipban-saas
+[2026-12-05 13:48] MEDIUM | dotnet nuget add source https://api.nuget.org/v3/index.json -n nuget.org | razao: restore do CompanionAgent/CompanionAgent.Tests falhava com NU1100 (nenhuma fonte nuget configurada na maquina), apesar de internet ok (HTTP 200 pro endpoint)
+[2026-12-05 13:48] MEDIUM | edicao CompanionAgent/CompanionAgent.csproj (add OutputType=Library) | razao: Sdk.Worker usa OutputType=Exe por padrao (exige Main), mas Task 4 do plano explicitamente nao inclui Program.cs/Worker.cs (Tasks 5-6) -- sem isso o build falhava com CS5001
+[2026-12-05 13:48] MEDIUM | edicao CompanionAgent.Tests/CompanionAgent.Tests.csproj (add ImplicitUsings=enable) | razao: teste dado no plano usa Path/Guid/File sem using explicito, exige ImplicitUsings pra compilar
