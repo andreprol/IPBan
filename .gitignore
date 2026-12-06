@@ -17,3 +17,7 @@ PublishProfiles/
 launchSettings.json
 .superpowers/
 node_modules/
+.secrets/
+.env
+.env.*
+publish/
