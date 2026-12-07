@@ -23,9 +23,20 @@ public class Worker(
             try
             {
                 var newBans = banWatcher.GetBansSince(_cursor);
-                var events = newBans.Select(b => new BanEventDto(
-                    b.IpAddress, "auto", DateTimeOffset.FromUnixTimeSeconds(b.BanDateUnix)
-                ));
+                // BanWatcher.BanRecord.BanDateUnix veio direto da coluna BanDate do
+                // IPBan (IPAddresses) -- apesar do nome, NAO e Unix seconds: o IPBan
+                // grava DateTime.Ticks (UTC) ali. FromUnixTimeSeconds nesse valor
+                // sempre lancava ArgumentOutOfRangeException (achado ao vivo
+                // 06/12/2026 na maquina do Bruno: heartbeat nunca reportava pq essa
+                // excecao acontecia dentro do try antes do SendAsync, pra TODA ban
+                // real do historico de producao).
+                // Ticks fora do intervalo valido de DateTime (linha realmente corrompida)
+                // nao pode travar o heartbeat inteiro pra sempre: pula so essa linha.
+                var events = newBans
+                    .Where(b => b.BanDateUnix >= DateTime.MinValue.Ticks && b.BanDateUnix <= DateTime.MaxValue.Ticks)
+                    .Select(b => new BanEventDto(
+                        b.IpAddress, "auto", new DateTimeOffset(new DateTime(b.BanDateUnix, DateTimeKind.Utc))
+                    ));
 
                 var response = await heartbeatClient.SendAsync(events);
 

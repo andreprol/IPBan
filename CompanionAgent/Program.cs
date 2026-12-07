@@ -1,3 +1,4 @@
+using System.Net.Http;
 using CompanionAgent;
 
 var builder = Host.CreateApplicationBuilder(args);
@@ -7,6 +8,17 @@ builder.Services.AddHttpClient<HeartbeatClient>((sp, client) =>
     var baseUrl = builder.Configuration["CompanionAgent:CentralServerBaseUrl"]
         ?? throw new InvalidOperationException("CompanionAgent:CentralServerBaseUrl não configurado");
     client.BaseAddress = new Uri(baseUrl);
+    // Sem timeout explícito, uma conexão que morre em silêncio do lado do túnel
+    // (Cloudflare) pode travar o SendAsync indefinidamente -- a thread do Worker
+    // fica presa nesse await, nunca cai no catch, e o processo parece "vivo" no
+    // Gerenciador de Tarefas mas nunca mais reporta heartbeat (achado ao vivo
+    // 06/12/2026 na máquina do Bruno: heartbeat parou ~13min após o start).
+    client.Timeout = TimeSpan.FromSeconds(30);
+}).ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+{
+    // Reciclar a conexão periodicamente evita reusar um socket que o túnel já
+    // derrubou do lado do servidor sem avisar o cliente.
+    PooledConnectionLifetime = TimeSpan.FromMinutes(2),
 });
 
 builder.Services.AddSingleton(sp =>
