@@ -72,6 +72,10 @@ if ($Action -eq "Status") {
     Invoke-Remote @'
 $log = "C:\IPBan\install-services.log"
 if (Test-Path $log) { Get-Content $log -Tail 25 } else { "install-services.log ainda nao existe" }
+"--- processos ---"
+Get-CimInstance Win32_Process -Filter "Name='DigitalRuby.IPBan.exe' OR Name='CompanionAgent.exe'" | ForEach-Object { "{0} PID {1} desde {2}: {3}" -f $_.Name, $_.ProcessId, $_.CreationDate, $_.ExecutablePath }
+$lf = "C:\IPBan\logfile.txt"
+if (Test-Path $lf) { "logfile.txt ultima escrita: {0}" -f (Get-Item $lf).LastWriteTime }
 "--- servicos ---"
 Get-Service IPBan, IPBanCompanion -ErrorAction SilentlyContinue | ForEach-Object { "{0}: {1} ({2})" -f $_.Name, $_.Status, $_.StartType }
 "--- tarefa ---"
