@@ -67,6 +67,13 @@ builder.Services.AddSingleton(sp =>
     return new CommandApplier(dir);
 });
 
+builder.Services.AddSingleton(sp =>
+{
+    var dir = builder.Configuration["CompanionAgent:IpBanDirectory"]
+        ?? throw new InvalidOperationException("IpBanDirectory não configurado");
+    return new BlacklistApplier(dir);
+});
+
 builder.Services.AddHostedService<Worker>();
 
 var host = builder.Build();

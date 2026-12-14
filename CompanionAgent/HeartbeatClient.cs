@@ -11,8 +11,15 @@ public record CommandDto(
     [property: JsonPropertyName("type")] string Type,
     [property: JsonPropertyName("ip_address")] string IpAddress);
 
+// Lista negra da loja. So vem quando a versao da loja difere da que o
+// Companion informou ter aplicado (ausente = nada a fazer).
+public record BlocklistDto(
+    [property: JsonPropertyName("version")] string Version,
+    [property: JsonPropertyName("ips")] List<string> Ips);
+
 public record HeartbeatResponse(
-    [property: JsonPropertyName("commands")] List<CommandDto> Commands);
+    [property: JsonPropertyName("commands")] List<CommandDto> Commands,
+    [property: JsonPropertyName("blocklist")] BlocklistDto? Blocklist = null);
 
 public record BanEventDto(
     [property: JsonPropertyName("ip_address")] string IpAddress,
@@ -21,11 +28,14 @@ public record BanEventDto(
 
 public class HeartbeatClient(HttpClient httpClient, string apiToken)
 {
-    public async Task<HeartbeatResponse> SendAsync(IEnumerable<BanEventDto> events)
+    // blocklistVersion: versao da lista negra ja aplicada (null = nenhuma). O
+    // campo vai sempre, mesmo null: e assim que o central sabe que este
+    // Companion entende lista negra.
+    public async Task<HeartbeatResponse> SendAsync(IEnumerable<BanEventDto> events, string? blocklistVersion = null)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, "/api/heartbeat");
         request.Headers.Authorization = new("Bearer", apiToken);
-        request.Content = JsonContent.Create(new { events });
+        request.Content = JsonContent.Create(new HeartbeatRequest(events, blocklistVersion));
 
         using var response = await httpClient.SendAsync(request);
         response.EnsureSuccessStatusCode();
@@ -34,3 +44,7 @@ public class HeartbeatClient(HttpClient httpClient, string apiToken)
         return result ?? new HeartbeatResponse([]);
     }
 }
+
+public record HeartbeatRequest(
+    [property: JsonPropertyName("events")] IEnumerable<BanEventDto> Events,
+    [property: JsonPropertyName("blocklist_version")] string? BlocklistVersion);

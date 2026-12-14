@@ -9,7 +9,8 @@ public class Worker(
     IConfiguration configuration,
     HeartbeatClient heartbeatClient,
     BanWatcher banWatcher,
-    CommandApplier commandApplier
+    CommandApplier commandApplier,
+    BlacklistApplier blacklistApplier
 ) : BackgroundService
 {
     private long _cursor = 0;
@@ -45,7 +46,7 @@ public class Worker(
                         b.IpAddress, "auto", new DateTimeOffset(new DateTime(b.BanDateUnix, DateTimeKind.Utc))
                     ));
 
-                var response = await heartbeatClient.SendAsync(events);
+                var response = await heartbeatClient.SendAsync(events, blacklistApplier.AppliedVersion);
 
                 foreach (var command in response.Commands)
                 {
@@ -61,6 +62,15 @@ public class Worker(
                     {
                         logger.LogWarning("comando de tipo desconhecido recebido: {Type} / {Ip}", command.Type, command.IpAddress);
                     }
+                }
+
+                // Lista negra permanente da loja, DEPOIS dos comandos: o central ja
+                // marcou os comandos como entregues, uma falha aqui nao pode perde-los.
+                // Try proprio: falha (arquivo travado, XML ilegivel, lista invalida) so
+                // e logada; a versao nao avanca e a lista volta no proximo heartbeat.
+                if (response.Blocklist is { } blocklist)
+                {
+                    ApplyBlocklist(blocklist);
                 }
 
                 // Se SendAsync ou ApplyBan/ApplyUnban falhar, o catch abaixo captura antes de
@@ -103,6 +113,31 @@ public class Worker(
             }
 
             await Task.Delay(TimeSpan.FromSeconds(intervalSeconds), stoppingToken);
+        }
+    }
+
+    private int _blocklistFailures = 0;
+
+    private void ApplyBlocklist(BlocklistDto blocklist)
+    {
+        var shortVersion = blocklist.Version[..Math.Min(12, blocklist.Version.Length)];
+        try
+        {
+            var changed = blacklistApplier.Apply(blocklist.Version, blocklist.Ips);
+            logger.LogInformation(
+                "lista negra da loja {Acao}: {Total} IPs (versao {Versao})",
+                changed ? "aplicada" : "ja estava aplicada", blocklist.Ips.Count, shortVersion);
+            _blocklistFailures = 0;
+        }
+        catch (Exception ex)
+        {
+            // Mesmo freio do heartbeat: nao inundar o Event Log a cada 30s.
+            _blocklistFailures++;
+            if (_blocklistFailures == 1 || _blocklistFailures % FailureLogEvery == 0)
+            {
+                logger.LogError(ex, "falha ao aplicar lista negra da loja (versao {Versao}, {Falhas} seguidas)",
+                    shortVersion, _blocklistFailures);
+            }
         }
     }
 }

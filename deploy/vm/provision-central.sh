@@ -63,6 +63,10 @@ EOF
   chown root:ipban "$ENVF"; chmod 0640 "$ENVF"
 fi
 
+# Migrations a cada execucao (todas idempotentes), ANTES do restart: o codigo
+# novo pode depender de coluna/tabela nova.
+sudo -u ipban bash -c "set -a; . '$ENVF'; set +a; node '$APP/central-server/src/db/migrate.js'"
+
 cat > /etc/systemd/system/ipban-central.service <<EOF
 [Unit]
 Description=IPBan SaaS central-server

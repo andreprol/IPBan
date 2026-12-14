@@ -9,7 +9,11 @@ router.post('/', machineAuth, async (req, res, next) => {
 
   let client;
   try {
-    const { events = [] } = req.body || {};
+    const { events = [], blocklist_version: reportedVersion } = req.body || {};
+    // Companion antigo nao manda o campo (undefined): nao mexe na coluna.
+    // Novo manda string (versao aplicada) ou null (nunca aplicou nada).
+    const reported = typeof reportedVersion === 'string' ? reportedVersion : null;
+    const reportsVersion = reportedVersion !== undefined;
     client = await pool.connect();
     await client.query('BEGIN');
 
@@ -25,6 +29,33 @@ router.post('/', machineAuth, async (req, res, next) => {
       `UPDATE machine SET last_heartbeat_at = now() WHERE id = $1`,
       [machineId]
     );
+
+    if (reportsVersion) {
+      await client.query(
+        `UPDATE machine
+           SET blocklist_applied_at = CASE WHEN blocklist_version IS DISTINCT FROM $2::text
+                                           THEN now() ELSE blocklist_applied_at END,
+               blocklist_version = $2::text
+         WHERE id = $1`,
+        [machineId, reported]
+      );
+    }
+
+    // Lista negra da loja: so vai na resposta quando a versao da loja difere da
+    // que o Companion diz ter aplicado. Loja sem lista cadastrada = campo ausente
+    // (Companion nao mexe na Blacklist). Companion antigo nunca recebe o campo.
+    let blocklist;
+    if (reportsVersion) {
+      const bl = await client.query(
+        `SELECT b.version, b.ips FROM site_blocklist b
+           JOIN machine m ON m.site_id = b.site_id
+         WHERE m.id = $1`,
+        [machineId]
+      );
+      if (bl.rows.length > 0 && bl.rows[0].version !== reported) {
+        blocklist = { version: bl.rows[0].version, ips: bl.rows[0].ips };
+      }
+    }
 
     const pending = await client.query(
       `SELECT id, type, ip_address FROM command
@@ -46,9 +77,13 @@ router.post('/', machineAuth, async (req, res, next) => {
 
     await client.query('COMMIT');
 
-    res.json({
+    const body = {
       commands: pending.rows.map((r) => ({ type: r.type, ip_address: r.ip_address })),
-    });
+    };
+    if (blocklist) {
+      body.blocklist = blocklist;
+    }
+    res.json(body);
   } catch (err) {
     if (client) {
       await client.query('ROLLBACK');

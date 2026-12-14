@@ -23,6 +23,8 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  await pool.query('DELETE FROM site_blocklist');
+  await pool.query('DELETE FROM tenant_api_key');
   await pool.query('DELETE FROM command');
   await pool.query('DELETE FROM ban_event');
   await pool.query('DELETE FROM machine');

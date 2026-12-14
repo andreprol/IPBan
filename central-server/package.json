@@ -5,7 +5,7 @@
   "type": "commonjs",
   "scripts": {
     "migrate": "node src/db/migrate.js",
-    "test": "jest",
+    "test": "jest --runInBand",
     "start": "node src/app.js"
   },
   "dependencies": {
