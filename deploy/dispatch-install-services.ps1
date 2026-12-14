@@ -25,7 +25,9 @@
 #>
 param(
     [Parameter(Mandatory)][string]$Hostname,
-    [ValidateSet("Install", "Status")][string]$Action = "Install",
+    [ValidateSet("Install", "Status", "SetCentralUrl")][string]$Action = "Install",
+    # SetCentralUrl: troca o CentralServerBaseUrl do appsettings.json do Companion e reinicia o servico
+    [ValidatePattern('^https://[A-Za-z0-9.-]+$')][string]$CentralUrl,
     # Pasta do CompanionAgent NA MAQUINA ALVO, quando ele nao esta rodando (sem
     # processo o instalador nao descobre sozinho). Bruno: C:\CompanionAgent.
     [ValidatePattern('^[A-Za-z]:\\[^"%&]*$')][string]$CompanionDir,
@@ -71,6 +73,27 @@ function Invoke-Remote([string]$script) {
         Write-Host "sem resposta em 45s (nao e necessariamente falha) -- rode -Action Status em 1-2 min" -ForegroundColor Yellow
     }
     Remove-Job $job -Force
+}
+
+if ($Action -eq "SetCentralUrl") {
+    if (-not $CentralUrl) { throw "-CentralUrl obrigatorio com -Action SetCentralUrl" }
+    Invoke-Remote (@'
+try {
+    $svc = Get-CimInstance Win32_Service -Filter "Name='IPBanCompanion'"
+    if (-not $svc) { throw "servico IPBanCompanion nao existe" }
+    $dir = Split-Path ($svc.PathName -replace '^"([^"]+)".*$', '$1')
+    $cfg = Join-Path $dir "appsettings.json"
+    Copy-Item $cfg "$cfg.bak-$(Get-Date -Format yyyyMMdd-HHmmss)"
+    $j = Get-Content $cfg -Raw | ConvertFrom-Json
+    $old = $j.CompanionAgent.CentralServerBaseUrl
+    $j.CompanionAgent.CentralServerBaseUrl = "__URL__"
+    $j | ConvertTo-Json -Depth 5 | Set-Content $cfg -Encoding UTF8
+    Restart-Service IPBanCompanion -Force
+    $s = Get-CimInstance Win32_Service -Filter "Name='IPBanCompanion'"
+    "OK central: $old -> __URL__ | IPBanCompanion {0} PID {1}" -f $s.State, $s.ProcessId
+} catch { "ERRO: $($_.Exception.Message)" }
+'@).Replace("__URL__", $CentralUrl)
+    return
 }
 
 if ($Action -eq "Status") {
