@@ -46,7 +46,9 @@ $t = $targets[0]
 Write-Host "Alvo: $($t.hostname) ($($t.location)) [$($t.id)] status=$($t.status)" -ForegroundColor Cyan
 if ($t.status -ne "online") { throw "maquina nao esta online" }
 
-$adminSecret = (Get-Content $AdminSecretPath -Raw).Trim()
+# Arquivo tem cabecalho ("adminSecret" + linha de "----") antes do valor: mesma
+# leitura dos scripts do Delirio Manager (deploy/push-agent-to-machines.ps1).
+$adminSecret = (Get-Content $AdminSecretPath | Where-Object { $_ -and $_ -notmatch '^-+$' -and $_ -ne 'adminSecret' } | Select-Object -First 1).Trim()
 
 function Invoke-Remote([string]$script) {
     # Base64 evita problema de aspas/$ no JSON -> agent -> powershell -Command
