@@ -26,6 +26,9 @@
 param(
     [Parameter(Mandatory)][string]$Hostname,
     [ValidateSet("Install", "Status")][string]$Action = "Install",
+    # Pasta do CompanionAgent NA MAQUINA ALVO, quando ele nao esta rodando (sem
+    # processo o instalador nao descobre sozinho). Bruno: C:\CompanionAgent.
+    [ValidatePattern('^[A-Za-z]:\\[^"%&]*$')][string]$CompanionDir,
     [string]$CompanionPublishDir = (Join-Path $PSScriptRoot "..\publish\companionagent-svc"),
     [string]$ServidorURL = "https://dt-manager.brazilsouth.cloudapp.azure.com",
     [string]$StorageAccount = "dtmanagerdr",
@@ -150,6 +153,8 @@ try {
     if ((Get-FileHash -Path $ps1 -Algorithm SHA256).Hash -ne "__SCRIPT_SHA__") { Remove-Item $ps1 -Force; throw "SHA256 do install-services.ps1 nao confere" }
     Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
     $arg = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -CompanionZipUrlFile "{1}"' -f $ps1, $urlFile
+    $compDir = "__COMPANION_DIR__"
+    if ($compDir) { $arg += ' -CompanionDir "{0}"' -f $compDir }
     $act = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $arg
     $set = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 15) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
     Register-ScheduledTask -TaskName $name -Action $act -Settings $set -User "SYSTEM" -RunLevel Highest -Force | Out-Null
@@ -158,7 +163,7 @@ try {
 } catch {
     "ERRO: $($_.Exception.Message)"
 }
-'@.Replace("__SCRIPT_URL__", $scriptUrl).Replace("__ZIP_URL__", $zipUrl).Replace("__ZIP_SHA__", $zipSha).Replace("__SCRIPT_SHA__", $scriptSha)
+'@.Replace("__SCRIPT_URL__", $scriptUrl).Replace("__ZIP_URL__", $zipUrl).Replace("__ZIP_SHA__", $zipSha).Replace("__SCRIPT_SHA__", $scriptSha).Replace("__COMPANION_DIR__", "$CompanionDir")
 
 Invoke-Remote $remote
 
