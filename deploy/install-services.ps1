@@ -1,35 +1,61 @@
 <#
 .SYNOPSIS
-    Registra IPBan e CompanionAgent como Servicos do Windows, sem interacao na tela.
+    Instala (do zero ou sobre o que ja existe) ou desinstala IPBan e CompanionAgent
+    como Servicos do Windows, sem interacao na tela.
 
 .DESCRIPTION
     Pendencia 5 (07/12/2026): na maquina do Bruno os dois rodavam como processo
     solto (Start-Process) e o IPBan parou sozinho em 06/12 ao fechar uma janela.
-    Este script:
-      1. Acha os exes em execucao (ou usa os caminhos padrao).
+
+    -Action Install (padrao):
+      0. Le e APAGA na hora os arquivos de entrada sensiveis: -IpBanZipUrlFile /
+         -CompanionZipUrlFile (URL SAS na linha 1, SHA256 na linha 2) e
+         -EnrollFile (JSON { "centralUrl": "...", "token": "ipbm_..." }). O
+         -EnrollFile e apagado em QUALQUER desfecho e o token nunca vai pro log.
+      1. Acha os exes em execucao (ou servico, ou caminhos padrao). IPBan ausente
+         e -IpBanZipUrlFile dado -> instalacao DO ZERO: baixa, confere SHA256
+         (obrigatorio) e extrai em $IpBanDir. Companion ausente e pacote dele
+         dado -> extrai em -CompanionDir (padrao C:\CompanionAgent).
       2. Endurece a ACL das pastas (servico roda como SYSTEM: usuario comum com
          escrita na pasta viraria SYSTEM trocando o exe).
       3. (Opcional) Valida o pacote novo do CompanionAgent (SHA256, self-contained).
+         -EnrollFile -> appsettings.json do Companion recebe ApiToken,
+         CentralServerBaseUrl, IpBanDirectory e IpBanSqlitePath (outras chaves
+         mantidas). Impoe no ipban.override.config UseDefaultBannedIPAddressHandler
+         =false e ProcessInternalIPAddresses=false, preservando Blacklist (escrita
+         pelo Companion) e o resto; override ilegivel nao e sobrescrito.
       4. Cria/atualiza os servicos "IPBan" e "IPBanCompanion" (start=auto,
          LocalSystem, restart automatico em falha) e troca os binarios do
          Companion PRESERVANDO o appsettings.json da maquina (ApiToken/URL).
       5. Confirma que os dois continuam de pe, com o MESMO PID, apos N segundos.
-      6. Em falha: rollback. Prioridade absoluta = IPBan rodando no final
-         (servico saudavel e mantido; senao processo solto relancado). Companion
-         volta ao binario/estado anterior em bloco separado -- uma falha la
-         nunca impede a recuperacao do IPBan.
+      6. Em falha: rollback. Prioridade absoluta = nunca deixar a maquina pior:
+         - IPBan que ja existia: servico saudavel e mantido; senao processo solto
+           relancado. Companion volta ao binario/estado anterior em bloco
+           separado -- uma falha la nunca impede a recuperacao do IPBan.
+         - Instalacao do zero: para e remove os servicos criados e as regras de
+           firewall do IPBan ($FirewallRulePrefix*), arquivos ficam pra
+           diagnostico. A maquina volta a ficar sem IPBan.
+
+    -Action Uninstall: para e remove os servicos IPBanCompanion e IPBan, para
+      processos soltos nas pastas conhecidas, remove as regras de firewall cujo
+      DisplayName comeca com $FirewallRulePrefix. NAO apaga pastas (log fica).
 
     Escrito pra rodar como SYSTEM via tarefa agendada (ver
     dispatch-install-services.ps1), porque o canal run_powershell do Delirio
     Manager mata o PowerShell em 30s. Resultado vai pra $LogPath; a ultima linha
-    e "RESULT: OK" ou "RESULT: FAIL <motivo>".
+    e "RESULT: OK ..." ou "RESULT: FAIL <motivo>".
 
     ASCII puro de proposito: PowerShell 5.1 le .ps1 sem BOM como ANSI.
 
 .EXAMPLE
     .\install-services.ps1 -CompanionZipPath C:\IPBan\companion-svc.zip
+.EXAMPLE
+    .\install-services.ps1 -IpBanZipUrlFile C:\Windows\Temp\x1.txt -CompanionZipUrlFile C:\Windows\Temp\x2.txt -EnrollFile C:\Windows\Temp\x3.json
+.EXAMPLE
+    .\install-services.ps1 -Action Uninstall
 #>
 param(
+    [ValidateSet("Install", "Uninstall")][string]$Action = "Install",
     [string]$IpBanDir = "C:\IPBan",
     [string]$CompanionDir,
     [string]$CompanionZipUrl,
@@ -38,19 +64,32 @@ param(
     # URL (linha 1) + SHA256 (linha 2) lidos de arquivo: a URL SAS tem '%' e '&',
     # que nao convem passar como argumento de tarefa agendada (expande %VAR%).
     [string]$CompanionZipUrlFile,
+    # Mesmo formato, pacote do IPBan (so usado quando o IPBan nao esta instalado).
+    [string]$IpBanZipUrlFile,
+    # JSON { "centralUrl": "https://...", "token": "ipbm_..." } -- apagado sempre.
+    [string]$EnrollFile,
     [string]$LogPath = "C:\IPBan\install-services.log",
     [int]$StabilitySeconds = 20,
     [int]$KeepBackups = 3,
     # So pra teste isolado (ex: simular o IPBan com outro exe service-aware)
     [string]$IpBanServiceName = "IPBan",
     [string]$CompanionServiceName = "IPBanCompanion",
-    [string]$IpBanExeName = "DigitalRuby.IPBan.exe"
+    [string]$IpBanExeName = "DigitalRuby.IPBan.exe",
+    # Prefixo (DisplayName) das regras que o IPBan cria. Padrao restrito: um
+    # prefixo vazio/curinga apagaria regras de firewall alheias.
+    [ValidatePattern('^[A-Za-z][A-Za-z0-9]{2,}_$')][string]$FirewallRulePrefix = "IPBan_"
 )
 
 $ErrorActionPreference = "Stop"
 $IpBanService = $IpBanServiceName
 $CompanionService = $CompanionServiceName
 $CompanionExeName = "CompanionAgent.exe"
+$DefaultCompanionDir = "C:\CompanionAgent"
+$OverrideFileName = "ipban.override.config"
+# Marca uma instalacao do zero ainda nao concluida: se ela falhar e o operador
+# rodar de novo, a sobra no disco continua sendo tratada como "do zero" (rollback
+# remove tudo em vez de relancar um IPBan solto que a maquina nunca teve).
+$FreshMarkerName = "_instalacao-do-zero.pendente"
 $SvcTimeout = [TimeSpan]::FromSeconds(30)
 
 function Write-Log([string]$msg) {
@@ -60,6 +99,14 @@ function Write-Log([string]$msg) {
     # qualquer funcao que loga (Start-SvcSafe devolvia [linha, PID] em vez do PID
     # e a checagem de estabilidade falhava -- achado no teste local 14/12).
     Write-Host $line
+}
+
+# Arquivos de entrada com segredo (token, URL SAS) nunca ficam no disco depois
+# do script, qualquer que seja o desfecho.
+function Remove-SensitiveInputs {
+    foreach ($f in @($EnrollFile, $IpBanZipUrlFile, $CompanionZipUrlFile)) {
+        if ($f -and (Test-Path -LiteralPath $f)) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+    }
 }
 
 function Get-RunningExePath([string]$exeName) {
@@ -170,12 +217,15 @@ function Register-AgentService([string]$name, [string]$display, [string]$descrip
     Invoke-Sc @("failureflag", $name, "1")
 }
 
-function Remove-ServiceSafe([string]$name) {
-    if (-not (Get-Service -Name $name -ErrorAction SilentlyContinue)) { return }
+# Devolve o exit code do sc delete (0 = ok, 1072 = ja marcado pra exclusao).
+function Remove-ServiceSafe([string]$name, [string]$context = "rollback") {
+    if (-not (Get-Service -Name $name -ErrorAction SilentlyContinue)) { return 0 }
     try { Stop-SvcSafe $name } catch { Write-Log "aviso: $($_.Exception.Message)" }
     & sc.exe delete $name | Out-Null
+    $rc = $LASTEXITCODE
     # 1072 = ja marcado pra exclusao (some quando o ultimo handle fechar)
-    Write-Log "rollback: sc delete $name -> exit $LASTEXITCODE"
+    Write-Log "${context}: sc delete $name -> exit $rc"
+    return $rc
 }
 
 function Start-Loose([string]$exePath) {
@@ -183,6 +233,16 @@ function Start-Loose([string]$exePath) {
         Start-Process -FilePath $exePath -WorkingDirectory (Split-Path $exePath) -WindowStyle Hidden
         Write-Log "rollback: processo solto relancado $(Split-Path $exePath -Leaf)"
     }
+}
+
+# Regras do IPBan tem o nome no DisplayName (o Name e um GUID).
+function Remove-PrefixedFirewallRules {
+    $rules = @(Get-NetFirewallRule -DisplayName "$FirewallRulePrefix*" -ErrorAction SilentlyContinue)
+    if ($rules.Count -eq 0) { Write-Log "nenhuma regra de firewall $FirewallRulePrefix* encontrada"; return }
+    $rules | Remove-NetFirewallRule -ErrorAction Stop
+    $left = @(Get-NetFirewallRule -DisplayName "$FirewallRulePrefix*" -ErrorAction SilentlyContinue).Count
+    Write-Log "regras de firewall $FirewallRulePrefix* removidas: $($rules.Count - $left) de $($rules.Count)"
+    if ($left -gt 0) { throw "sobraram $left regras de firewall $FirewallRulePrefix*" }
 }
 
 # Servico roda como SYSTEM: pasta de binarios so pode ser gravavel por SYSTEM e
@@ -206,112 +266,378 @@ function Test-ApiToken([string]$settingsPath) {
     return -not [string]::IsNullOrWhiteSpace($tok)
 }
 
+# URL na linha 1, SHA256 na linha 2. O arquivo e apagado assim que lido.
+function Read-UrlFile([string]$path, [string]$label) {
+    if (-not (Test-Path -LiteralPath $path)) { throw "arquivo de URL do $label nao encontrado: $path" }
+    $lines = @(Get-Content -LiteralPath $path | Where-Object { $_.Trim() })
+    Remove-Item -LiteralPath $path -Force
+    if ($lines.Count -lt 1) { throw "arquivo de URL do $label vazio" }
+    $r = @{ Url = $lines[0].Trim(); Sha = $null }
+    if ($lines.Count -ge 2) { $r.Sha = $lines[1].Trim() }
+    return $r
+}
+
+# Le o cadastro da maquina e apaga o arquivo na hora. Nenhuma mensagem de erro
+# carrega o conteudo (o token nunca pode ir pro log).
+function Read-EnrollFile([string]$path) {
+    if (-not (Test-Path -LiteralPath $path)) { throw "EnrollFile nao encontrado: $path" }
+    $raw = $null
+    try { $raw = [IO.File]::ReadAllText($path) }
+    finally { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
+    $e = $null
+    try { $e = $raw | ConvertFrom-Json } catch { $e = $null }
+    if (-not $e) { throw "EnrollFile nao e JSON valido (conteudo nao registrado no log)" }
+    $url = ([string]$e.centralUrl).Trim()
+    $tok = ([string]$e.token).Trim()
+    $u = $null
+    if (-not [Uri]::TryCreate($url, [UriKind]::Absolute, [ref]$u) -or $u.Scheme -ne "https") {
+        throw "EnrollFile: centralUrl ausente ou nao e https://"
+    }
+    if ($tok -notmatch '^ipbm_[A-Za-z0-9_-]+$') { throw "EnrollFile: token ausente ou fora do formato ipbm_..." }
+    return @{ CentralUrl = $url; Token = $tok }
+}
+
+# Grava UTF-8 sem BOM via temporario + troca: leitor nunca ve arquivo pela metade.
+# [NullString]::Value e nao $null: o PS 5.1 converte $null em "" pra parametro
+# string de metodo .NET e o File.Replace recusa "" como caminho de backup.
+function Write-Utf8FileAtomic([string]$path, [string]$text) {
+    $tmp = "$path.$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        [IO.File]::WriteAllText($tmp, $text, (New-Object Text.UTF8Encoding($false)))
+        if (Test-Path -LiteralPath $path) { [IO.File]::Replace($tmp, $path, [NullString]::Value) }
+        else { [IO.File]::Move($tmp, $path) }
+    } finally {
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+# Baixa (ou usa o zip local), confere SHA256, extrai no staging e confere que o
+# pacote e self-contained. Devolve a pasta que contem o exe. URL file:// aceita
+# (pacote numa pasta/compartilhamento local).
+function Get-ValidatedPackage([string]$label, [string]$url, [string]$path, [string]$sha, [string]$exeName, [string[]]$required) {
+    $zip = $path
+    $downloaded = $false
+    if ($url) {
+        $zip = Join-Path $stagingRoot "$label.zip"
+        $downloaded = $true
+        Write-Log "baixando pacote do $label"
+        $uri = [Uri]$url
+        if ($uri.IsFile) {
+            Copy-Item -LiteralPath $uri.LocalPath -Destination $zip -Force
+        } else {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            $ProgressPreference = "SilentlyContinue"
+            Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing -TimeoutSec 300
+        }
+    }
+    if (-not $zip -or -not (Test-Path $zip)) { throw "zip do $label nao encontrado: $zip" }
+    if ($sha) {
+        $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash
+        if ($hash -ne $sha.ToUpperInvariant()) { throw "SHA256 do zip do $label nao confere (esperado $sha, veio $hash)" }
+        Write-Log "SHA256 do pacote do $label confere"
+    } elseif ($downloaded) {
+        throw "zip do $label baixado sem SHA256 pra conferir -- recusado"
+    }
+    $extractDir = Join-Path $stagingRoot "x-$label"
+    Expand-Archive -Path $zip -DestinationPath $extractDir -Force
+    # aceita zip com os arquivos na raiz ou dentro de uma subpasta unica
+    $newExe = Get-ChildItem -Path $extractDir -Filter $exeName -Recurse | Select-Object -First 1
+    if (-not $newExe) { throw "zip do $label nao contem $exeName" }
+    $dir = $newExe.DirectoryName
+    # O exe e so o apphost (~150KB); o codigo fica na dll. hostfxr/coreclr provam
+    # que o pacote e self-contained -- a maquina do Bruno NAO tem runtime .NET
+    # (06/12: build framework-dependente morria com "No frameworks were found").
+    foreach ($req in $required) {
+        if (-not (Test-Path (Join-Path $dir $req))) { throw "pacote do $label incompleto/nao self-contained: falta $req" }
+    }
+    $pkgMB = [math]::Round(((Get-ChildItem $dir -Recurse -File | Measure-Object Length -Sum).Sum)/1MB, 1)
+    Write-Log "pacote do $label validado (self-contained, $pkgMB MB)"
+    return $dir
+}
+
+# Copia preservando a estrutura de subpastas. Arquivos em $keepExisting so sao
+# copiados se ainda nao existirem no destino (appsettings.json da maquina,
+# override do IPBan).
+function Copy-PackageFiles([string]$src, [string]$dest, [string[]]$keepExisting) {
+    Get-ChildItem -Path $src -Recurse -File | ForEach-Object {
+        $rel = $_.FullName.Substring($src.Length).TrimStart('\')
+        $target = Join-Path $dest $rel
+        if (($keepExisting -contains $_.Name) -and (Test-Path -LiteralPath $target)) { return }
+        $targetDir = Split-Path $target
+        if (-not (Test-Path $targetDir)) { New-Item -ItemType Directory -Path $targetDir -Force | Out-Null }
+        Copy-Item -LiteralPath $_.FullName -Destination $target -Force
+    }
+}
+
+# appsettings.json com o cadastro aplicado; demais chaves preservadas.
+function New-EnrolledSettingsJson([string]$basePath, $enroll, [string]$ipbanDir) {
+    $obj = $null
+    if ($basePath) {
+        try { $obj = Get-Content -LiteralPath $basePath -Raw | ConvertFrom-Json } catch { $obj = $null }
+        if (-not $obj) { throw "appsettings.json ilegivel em $basePath -- nao alterado" }
+    } else {
+        $obj = New-Object PSObject
+    }
+    if (-not $obj.CompanionAgent) { $obj | Add-Member -NotePropertyName CompanionAgent -NotePropertyValue (New-Object PSObject) -Force }
+    $ca = $obj.CompanionAgent
+    $ca | Add-Member -NotePropertyName CentralServerBaseUrl -NotePropertyValue $enroll.CentralUrl -Force
+    $ca | Add-Member -NotePropertyName ApiToken -NotePropertyValue $enroll.Token -Force
+    $ca | Add-Member -NotePropertyName IpBanDirectory -NotePropertyValue $ipbanDir -Force
+    # o pacote vem com C:\Program Files\IPBan\ipban.sqlite: segue o IpBanDirectory real
+    $ca | Add-Member -NotePropertyName IpBanSqlitePath -NotePropertyValue (Join-Path $ipbanDir "ipban.sqlite") -Force
+    return ($obj | ConvertTo-Json -Depth 10)
+}
+
+# Impoe as duas chaves no override. Nunca recria um arquivo existente: so edita
+# (ou insere) as chaves, preservando Blacklist (do Companion), Whitelist e o
+# resto. Ilegivel -> nao mexe, loga e segue. Devolve $true se ficou imposto.
+function Set-IpBanOverride([string]$dir) {
+    $path = Join-Path $dir $OverrideFileName
+    $enforced = [ordered]@{ UseDefaultBannedIPAddressHandler = "false"; ProcessInternalIPAddresses = "false" }
+    if (-not (Test-Path -LiteralPath $path)) {
+        $xml = @(
+            '<?xml version="1.0"?>',
+            '<configuration>',
+            '  <appSettings>',
+            '    <add key="UseDefaultBannedIPAddressHandler" value="false" />',
+            '    <add key="ProcessInternalIPAddresses" value="false" />',
+            '    <add key="Blacklist" value="" />',
+            '  </appSettings>',
+            '</configuration>',
+            ''
+        ) -join "`r`n"
+        Write-Utf8FileAtomic $path $xml
+        Write-Log "$OverrideFileName criado (UseDefaultBannedIPAddressHandler=false, ProcessInternalIPAddresses=false, Blacklist vazia)"
+        return $true
+    }
+    $doc = New-Object Xml.XmlDocument
+    $doc.PreserveWhitespace = $true
+    try { $doc.Load($path) } catch {
+        Write-Log "AVISO: $OverrideFileName ilegivel, NAO alterado (IPBan segue com o que tem): $($_.Exception.Message)"
+        return $false
+    }
+    if (-not $doc.DocumentElement -or $doc.DocumentElement.Name -ne "configuration") {
+        Write-Log "AVISO: $OverrideFileName sem elemento <configuration>, NAO alterado"
+        return $false
+    }
+    $appSettings = $doc.SelectSingleNode("/configuration/appSettings")
+    if (-not $appSettings) { $appSettings = $doc.DocumentElement.AppendChild($doc.CreateElement("appSettings")) }
+    $changed = @()
+    foreach ($k in $enforced.Keys) {
+        $nodes = @($appSettings.SelectNodes("add[@key='$k']"))
+        if ($nodes.Count -eq 0) {
+            $n = $doc.CreateElement("add")
+            $n.SetAttribute("key", $k)
+            $n.SetAttribute("value", $enforced[$k])
+            [void]$appSettings.AppendChild($n)
+            $changed += $k
+        } else {
+            foreach ($n in $nodes) {
+                if ($n.GetAttribute("value") -ne $enforced[$k]) { $n.SetAttribute("value", $enforced[$k]); $changed += $k }
+            }
+        }
+    }
+    if ($changed.Count -eq 0) { Write-Log "$OverrideFileName ja tinha as chaves impostas"; return $true }
+    $tmp = "$path.$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        $doc.Save($tmp)
+        for ($i = 1; ; $i++) {
+            # IPBan/Companion podem estar lendo o arquivo nesse instante
+            try { [IO.File]::Replace($tmp, $path, [NullString]::Value); break }
+            catch [IO.IOException] { if ($i -ge 5) { throw }; Start-Sleep -Milliseconds 500 }
+        }
+    } catch {
+        Write-Log "AVISO: nao consegui gravar $OverrideFileName, NAO alterado: $($_.Exception.Message)"
+        return $false
+    } finally {
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    }
+    Write-Log "${OverrideFileName}: chaves impostas ($(($changed | Select-Object -Unique) -join ', ')), demais preservadas"
+    return $true
+}
+
+function Invoke-Uninstall {
+    $errs = @()
+    # Exes conhecidos ANTES de apagar os servicos (o caminho vem do registro deles)
+    $exePaths = @()
+    foreach ($n in @($CompanionService, $IpBanService)) { $p = Get-ServiceExePath $n; if ($p) { $exePaths += $p } }
+    $exePaths += (Join-Path $IpBanDir $IpBanExeName)
+    $compDirs = if ($CompanionDir) { @($CompanionDir) } else { @((Join-Path $IpBanDir "CompanionAgent"), $DefaultCompanionDir) }
+    foreach ($d in $compDirs) { $exePaths += (Join-Path $d $CompanionExeName) }
+
+    # Companion primeiro, IPBan depois; IPBan TEM que estar parado antes de tirar as
+    # regras, senao ele recria.
+    foreach ($n in @($CompanionService, $IpBanService)) {
+        if (-not (Get-Service -Name $n -ErrorAction SilentlyContinue)) { Write-Log "servico $n nao existe"; continue }
+        try {
+            Stop-SvcSafe $n
+            & sc.exe delete $n | Out-Null
+            $rc = $LASTEXITCODE
+            Write-Log "uninstall: sc delete $n -> exit $rc"
+            if ($rc -ne 0 -and $rc -ne 1072) { $errs += "sc delete $n exit $rc" }
+        } catch { $errs += $_.Exception.Message }
+    }
+    foreach ($p in ($exePaths | Select-Object -Unique)) {
+        try { if ($p -and (Test-Path -LiteralPath $p)) { Stop-LooseProcess $p } } catch { $errs += $_.Exception.Message }
+    }
+    $other = Get-RunningExePath $IpBanExeName
+    if ($other) { $errs += "IPBan ainda rodando fora das pastas conhecidas ($other) -- recriaria as regras" }
+    try { Remove-PrefixedFirewallRules } catch { $errs += $_.Exception.Message }
+
+    if ($errs.Count -gt 0) { Write-Log "RESULT: FAIL $($errs -join '; ')"; return 1 }
+    Write-Log "RESULT: OK uninstalled"
+    return 0
+}
+
 # ---------------------------------------------------------------------------
 $logDir = Split-Path $LogPath
 if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
-Write-Log "==== install-services.ps1 inicio (usuario: $([Security.Principal.WindowsIdentity]::GetCurrent().Name)) ===="
+Write-Log "==== install-services.ps1 -Action $Action inicio (usuario: $([Security.Principal.WindowsIdentity]::GetCurrent().Name)) ===="
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $isAdmin) { Write-Log "RESULT: FAIL precisa rodar como administrador/SYSTEM"; exit 1 }
+if (-not $isAdmin) { Remove-SensitiveInputs; Write-Log "RESULT: FAIL precisa rodar como administrador/SYSTEM"; exit 1 }
 
 # Duas instancias simultaneas (operador disparando de novo) se sabotariam: uma
 # para/remove o que a outra acabou de subir.
 $mutex = New-Object Threading.Mutex($false, "Global\IPBanSaaSInstallServices")
 $gotMutex = $false
 try { $gotMutex = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $gotMutex = $true }
-if (-not $gotMutex) { Write-Log "RESULT: FAIL outra instancia ja esta em execucao"; exit 1 }
+if (-not $gotMutex) { Remove-SensitiveInputs; Write-Log "RESULT: FAIL outra instancia ja esta em execucao"; exit 1 }
+
+if ($Action -eq "Uninstall") {
+    $exitCode = 1
+    try { $exitCode = Invoke-Uninstall }
+    catch { Write-Log "RESULT: FAIL $($_.Exception.Message)"; $exitCode = 1 }
+    finally {
+        Remove-SensitiveInputs
+        if ($gotMutex) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
+    exit $exitCode
+}
 
 $state = @{
     IpBanWasLoose = $false; CompanionWasLoose = $false
     IpBanServiceCreated = $false; CompanionServiceCreated = $false
     CompanionServiceExisted = $false; CompanionTouched = $false
     CompanionBackup = $null
+    IpBanFresh = $false; IpBanStarted = $false; CompanionFresh = $false
 }
 $ipbanExe = $null; $companionExe = $null; $companionDirReal = $null
-$zip = $null; $zipDownloaded = $false; $stagingRoot = $null
+$stagingRoot = $null
 $exitCode = 1
 
 try {
+    # 0. Entradas sensiveis: lidas e apagadas antes de qualquer outra coisa
+    $ipbanPkg = $null
+    if ($IpBanZipUrlFile) { $ipbanPkg = Read-UrlFile $IpBanZipUrlFile "IPBan" }
     if ($CompanionZipUrlFile) {
-        if (-not (Test-Path $CompanionZipUrlFile)) { throw "arquivo de URL nao encontrado: $CompanionZipUrlFile" }
-        $lines = @(Get-Content $CompanionZipUrlFile | Where-Object { $_.Trim() })
-        Remove-Item $CompanionZipUrlFile -Force
-        $CompanionZipUrl = $lines[0].Trim()
-        if ($lines.Count -ge 2) { $CompanionZipSha256 = $lines[1].Trim() }
+        $c = Read-UrlFile $CompanionZipUrlFile "CompanionAgent"
+        $CompanionZipUrl = $c.Url
+        if ($c.Sha) { $CompanionZipSha256 = $c.Sha }
     }
+    $enroll = $null
+    if ($EnrollFile) { $enroll = Read-EnrollFile $EnrollFile }
+    $companionPkgGiven = [bool]($CompanionZipUrl -or $CompanionZipPath)
 
     # 1. Localizar exes: processo rodando > servico ja existente > padrao
     $ipbanExe = Get-RunningExePath $IpBanExeName
-    if ($ipbanExe) { $state.IpBanWasLoose = -not (Get-Service $IpBanService -ErrorAction SilentlyContinue) }
+    $ipbanRunning = [bool]$ipbanExe
+    $ipbanSvcExisted = [bool](Get-Service $IpBanService -ErrorAction SilentlyContinue)
+    if ($ipbanExe) { $state.IpBanWasLoose = -not $ipbanSvcExisted }
     if (-not $ipbanExe) { $ipbanExe = Get-ServiceExePath $IpBanService }
     if (-not $ipbanExe) { $ipbanExe = Join-Path $IpBanDir $IpBanExeName }
-    if (-not (Test-Path $ipbanExe)) { throw "IPBan nao encontrado em $ipbanExe" }
+    $ipbanDirReal = Split-Path $ipbanExe
+    $freshMarker = Join-Path $ipbanDirReal $FreshMarkerName
+    # Do zero = nada do IPBan rodando nem registrado, e exe ausente (ou sobra de
+    # uma instalacao do zero que falhou, marcada por $FreshMarkerName).
+    $state.IpBanFresh = (-not $ipbanRunning) -and (-not $ipbanSvcExisted) -and
+        ((-not (Test-Path $ipbanExe)) -or (Test-Path $freshMarker))
+    $fetchIpBan = $state.IpBanFresh -and [bool]$ipbanPkg
+    if (-not (Test-Path $ipbanExe) -and -not $fetchIpBan) { throw "IPBan nao encontrado em $ipbanExe" }
 
     $companionExe = Get-RunningExePath $CompanionExeName
     if ($companionExe) { $state.CompanionWasLoose = -not (Get-Service $CompanionService -ErrorAction SilentlyContinue) }
     if (-not $companionExe) { $companionExe = Get-ServiceExePath $CompanionService }
-    if (-not $companionExe -and $CompanionDir) { $companionExe = Join-Path $CompanionDir $CompanionExeName }
-    if (-not $companionExe) { $companionExe = Join-Path $IpBanDir "CompanionAgent\$CompanionExeName" }
-    if (-not (Test-Path $companionExe)) { throw "CompanionAgent nao encontrado em $companionExe (use -CompanionDir)" }
+    if (-not $companionExe) {
+        $cands = if ($CompanionDir) { @($CompanionDir) } else { @((Join-Path $IpBanDir "CompanionAgent"), $DefaultCompanionDir) }
+        foreach ($d in $cands) {
+            $cand = Join-Path $d $CompanionExeName
+            if (Test-Path $cand) { $companionExe = $cand; break }
+        }
+        if (-not $companionExe) {
+            if (-not $companionPkgGiven) { throw "CompanionAgent nao encontrado em $($cands -join ' / ') (use -CompanionDir)" }
+            $companionExe = Join-Path $cands[-1] $CompanionExeName
+            $state.CompanionFresh = $true
+        }
+    }
+    if (-not $state.CompanionFresh -and -not (Test-Path $companionExe)) { throw "CompanionAgent nao encontrado em $companionExe (use -CompanionDir)" }
     $companionDirReal = Split-Path $companionExe
     $settings = Join-Path $companionDirReal "appsettings.json"
-    if (-not (Test-Path $settings)) { throw "appsettings.json ausente em $companionDirReal" }
-    if (-not (Test-ApiToken $settings)) { throw "ApiToken vazio em $settings (nem COMPANIONAGENT_APITOKEN de maquina) -- agent tomaria 401 pra sempre" }
+    if (-not $enroll) {
+        if (Test-Path $settings) {
+            if (-not (Test-ApiToken $settings)) { throw "ApiToken vazio em $settings (nem COMPANIONAGENT_APITOKEN de maquina) -- agent tomaria 401 pra sempre" }
+        } elseif (-not $state.CompanionFresh) {
+            throw "appsettings.json ausente em $companionDirReal"
+        }
+    }
 
-    Write-Log "IPBan: $ipbanExe (solto=$($state.IpBanWasLoose))"
-    Write-Log "Companion: $companionExe (solto=$($state.CompanionWasLoose))"
+    Write-Log "IPBan: $ipbanExe (solto=$($state.IpBanWasLoose), do zero=$($state.IpBanFresh))"
+    Write-Log "Companion: $companionExe (solto=$($state.CompanionWasLoose), do zero=$($state.CompanionFresh))"
 
-    # 2. ACL antes de qualquer binario ser trocado ou registrado como servico
-    $ipbanDirReal = Split-Path $ipbanExe
+    # 2. ACL antes de qualquer binario ser trocado, extraido ou registrado como servico
+    if (-not (Test-Path $ipbanDirReal)) { New-Item -ItemType Directory -Path $ipbanDirReal -Force | Out-Null }
     Protect-Dir $ipbanDirReal
+    if ($state.IpBanFresh) { Set-Content -LiteralPath $freshMarker -Value (Get-Date -Format o) -Encoding ASCII }
+    if (-not (Test-Path $companionDirReal)) { New-Item -ItemType Directory -Path $companionDirReal -Force | Out-Null }
     if (-not $companionDirReal.StartsWith($ipbanDirReal + "\", [StringComparison]::OrdinalIgnoreCase)) { Protect-Dir $companionDirReal }
 
-    # 3. Pacote novo do CompanionAgent: validar tudo ANTES de parar qualquer coisa
+    # 3. Pacotes: validar tudo ANTES de parar qualquer coisa
     $stagingDir = $null
-    if ($CompanionZipUrl -or $CompanionZipPath) {
+    if ($fetchIpBan -or $companionPkgGiven) {
         # staging dentro da pasta ja protegida, nome imprevisivel (C:\Windows\Temp
         # aceita pasta criada por usuario comum -> troca de DLL antes da copia)
         $stagingRoot = Join-Path $ipbanDirReal ("_staging-" + [guid]::NewGuid().ToString("N"))
         New-Item -ItemType Directory -Path $stagingRoot | Out-Null
-        $zip = $CompanionZipPath
-        if ($CompanionZipUrl) {
-            $zip = Join-Path $stagingRoot "companion-svc.zip"
-            $zipDownloaded = $true
-            Write-Log "baixando pacote do CompanionAgent"
-            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-            $ProgressPreference = "SilentlyContinue"
-            Invoke-WebRequest -Uri $CompanionZipUrl -OutFile $zip -UseBasicParsing -TimeoutSec 300
-        }
-        if (-not (Test-Path $zip)) { throw "zip do CompanionAgent nao encontrado: $zip" }
-        if ($CompanionZipSha256) {
-            $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash
-            if ($hash -ne $CompanionZipSha256.ToUpperInvariant()) { throw "SHA256 do zip nao confere (esperado $CompanionZipSha256, veio $hash)" }
-            Write-Log "SHA256 do pacote confere"
-        } elseif ($zipDownloaded) {
-            throw "zip baixado sem SHA256 pra conferir -- recusado"
-        }
-        $extractDir = Join-Path $stagingRoot "x"
-        Expand-Archive -Path $zip -DestinationPath $extractDir -Force
-        # aceita zip com os arquivos na raiz ou dentro de uma subpasta unica
-        $newExe = Get-ChildItem -Path $extractDir -Filter $CompanionExeName -Recurse | Select-Object -First 1
-        if (-not $newExe) { throw "zip nao contem $CompanionExeName" }
-        $stagingDir = $newExe.DirectoryName
-        # O exe e so o apphost (~150KB); o codigo fica no CompanionAgent.dll. hostfxr/coreclr
-        # provam que o pacote e self-contained -- a maquina do Bruno NAO tem runtime .NET
-        # (06/12: build framework-dependente morria com "No frameworks were found").
-        foreach ($req in @("CompanionAgent.dll", "CompanionAgent.runtimeconfig.json", "hostfxr.dll", "coreclr.dll")) {
-            if (-not (Test-Path (Join-Path $stagingDir $req))) { throw "pacote incompleto/nao self-contained: falta $req" }
-        }
-        $pkgMB = [math]::Round(((Get-ChildItem $stagingDir -Recurse -File | Measure-Object Length -Sum).Sum)/1MB, 1)
-        Write-Log "pacote novo validado (self-contained, $pkgMB MB)"
     }
+    if ($companionPkgGiven) {
+        $stagingDir = Get-ValidatedPackage "CompanionAgent" $CompanionZipUrl $CompanionZipPath $CompanionZipSha256 $CompanionExeName @("CompanionAgent.dll", "CompanionAgent.runtimeconfig.json", "hostfxr.dll", "coreclr.dll")
+    }
+    if (-not $enroll -and $state.CompanionFresh -and -not (Test-Path $settings)) {
+        # Companion do zero sem cadastro: o appsettings.json do pacote (sem token)
+        # so serve se a maquina tiver COMPANIONAGENT_APITOKEN
+        $pkgSettings = Join-Path $stagingDir "appsettings.json"
+        $tokOk = if (Test-Path $pkgSettings) { Test-ApiToken $pkgSettings } else {
+            -not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable("COMPANIONAGENT_APITOKEN", "Machine")) }
+        if (-not $tokOk) { throw "ApiToken vazio no pacote do CompanionAgent (nem COMPANIONAGENT_APITOKEN de maquina) -- use -EnrollFile" }
+    }
+    if ($fetchIpBan) {
+        $ipbanStaging = Get-ValidatedPackage "IPBan" $ipbanPkg.Url $null $ipbanPkg.Sha $IpBanExeName @("DigitalRuby.IPBan.dll", "hostfxr.dll", "coreclr.dll", "ipban.config")
+        # IPBan nao esta rodando (instalacao do zero): extrair direto na pasta final
+        Copy-PackageFiles $ipbanStaging $ipbanDirReal @($OverrideFileName)
+        Write-Log "pacote do IPBan extraido em $ipbanDirReal"
+    }
+
+    # 3b. Cadastro: monta o appsettings.json novo agora (falha aqui nao para nada);
+    # grava no passo 4b, com o Companion parado.
+    $newSettingsJson = $null
+    if ($enroll) {
+        $base = $null
+        if (Test-Path $settings) { $base = $settings }
+        elseif ($stagingDir -and (Test-Path (Join-Path $stagingDir "appsettings.json"))) { $base = Join-Path $stagingDir "appsettings.json" }
+        $newSettingsJson = New-EnrolledSettingsJson $base $enroll $ipbanDirReal
+    }
+
+    # 3c. Override do IPBan (antes de subir o servico: o IPBan ja nasce com ele)
+    $overrideOk = Set-IpBanOverride $ipbanDirReal
 
     # 4a. IPBan: parar (servico ou processo solto) e registrar servico
     $state.IpBanServiceCreated = -not (Get-Service $IpBanService -ErrorAction SilentlyContinue)
     Stop-SvcSafe $IpBanService
     Stop-LooseProcess $ipbanExe
     Register-AgentService $IpBanService "IPBan" "IPBan - bloqueio de brute force (RDP etc.) no Windows Firewall" $ipbanExe
+    $state.IpBanStarted = $true
     $ipbanPid = Start-SvcSafe $IpBanService
     # IPBan estavel ANTES de mexer no Companion: se o IPBan nao fica de pe, o
     # Companion nem e tocado e o rollback so precisa cuidar do IPBan.
@@ -324,19 +650,22 @@ try {
     Stop-SvcSafe $CompanionService
     Stop-LooseProcess $companionExe
     if ($stagingDir) {
-        # backup dentro da pasta protegida: o rollback copia ele de volta como binario SYSTEM
-        $backup = Join-Path $ipbanDirReal "_backup-companion-$(Get-Date -Format yyyyMMdd-HHmmss)"
-        Copy-Item -Path $companionDirReal -Destination $backup -Recurse -Force
-        $state.CompanionBackup = $backup
-        Write-Log "backup do CompanionAgent antigo em $backup"
-        Get-ChildItem -Path $stagingDir -Recurse -File | Where-Object { $_.Name -ne "appsettings.json" } | ForEach-Object {
-            $rel = $_.FullName.Substring($stagingDir.Length).TrimStart('\')
-            $dest = Join-Path $companionDirReal $rel
-            $destDir = Split-Path $dest
-            if (-not (Test-Path $destDir)) { New-Item -ItemType Directory -Path $destDir -Force | Out-Null }
-            Copy-Item -Path $_.FullName -Destination $dest -Force
+        if ($state.CompanionFresh) {
+            Copy-PackageFiles $stagingDir $companionDirReal @("appsettings.json")
+            Write-Log "pacote do CompanionAgent extraido em $companionDirReal"
+        } else {
+            # backup dentro da pasta protegida: o rollback copia ele de volta como binario SYSTEM
+            $backup = Join-Path $ipbanDirReal "_backup-companion-$(Get-Date -Format yyyyMMdd-HHmmss)"
+            Copy-Item -Path $companionDirReal -Destination $backup -Recurse -Force
+            $state.CompanionBackup = $backup
+            Write-Log "backup do CompanionAgent antigo em $backup"
+            Copy-PackageFiles $stagingDir $companionDirReal @("appsettings.json")
+            Write-Log "binarios novos copiados (appsettings.json preservado)"
         }
-        Write-Log "binarios novos copiados (appsettings.json preservado)"
+    }
+    if ($newSettingsJson) {
+        Write-Utf8FileAtomic $settings $newSettingsJson
+        Write-Log "appsettings.json do Companion com o cadastro (CentralServerBaseUrl=$($enroll.CentralUrl), IpBanDirectory=$ipbanDirReal; token nao registrado em log)"
     }
     Register-AgentService $CompanionService "IPBan Companion" "IPBan SaaS - heartbeat e comandos ban/unban do servidor central" $companionExe
     $companionPid = Start-SvcSafe $CompanionService
@@ -358,17 +687,29 @@ try {
             Sort-Object Name -Descending | Select-Object -Skip $KeepBackups |
             ForEach-Object { Remove-Item $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
     }
+    if (Test-Path -LiteralPath $freshMarker) { Remove-Item -LiteralPath $freshMarker -Force }
 
-    Write-Log "RESULT: OK IPBan e IPBanCompanion rodando como servico (auto, restart em falha)"
+    $extra = ""
+    if ($state.IpBanFresh) { $extra += " [instalado do zero]" }
+    if (-not $overrideOk) { $extra += " (aviso: $OverrideFileName nao imposto, ver log)" }
+    Write-Log "RESULT: OK IPBan e IPBanCompanion rodando como servico (auto, restart em falha)$extra"
     $exitCode = 0
 }
 catch {
     $err = $_
     Write-Log "ERRO: $($err.Exception.Message)"
 
-    # Rollback 1 -- IPBan PRIMEIRO e isolado: a maquina nao pode ficar sem IPBan.
+    # Rollback 1 -- IPBan PRIMEIRO e isolado.
     try {
-        if (Test-SvcHealthy $IpBanService) {
+        if ($state.IpBanFresh) {
+            # Do zero: a maquina nao tinha IPBan e continua sem (nem servico, nem
+            # regra de firewall solta). Arquivos ficam no disco pra diagnostico.
+            # Cada passo isolado; regras so depois do IPBan parado (senao ele recria).
+            try { if ($state.IpBanServiceCreated) { [void](Remove-ServiceSafe $IpBanService) } } catch { Write-Log "rollback: $($_.Exception.Message)" }
+            try { if ($ipbanExe -and (Test-Path $ipbanExe)) { Stop-LooseProcess $ipbanExe } } catch { Write-Log "rollback: $($_.Exception.Message)" }
+            if ($state.IpBanStarted) { Remove-PrefixedFirewallRules }
+            Write-Log "rollback: instalacao do zero desfeita (servico e regras $FirewallRulePrefix* removidos, arquivos mantidos)"
+        } elseif (Test-SvcHealthy $IpBanService) {
             # Servico saudavel (novo ou antigo) e melhor que processo solto: mantem.
             Write-Log "rollback: servico $IpBanService saudavel (mesmo PID por 10s), mantido"
         } else {
@@ -377,7 +718,7 @@ catch {
             }
             if (-not (Test-SvcHealthy $IpBanService)) {
                 if ($state.IpBanServiceCreated) {
-                    Remove-ServiceSafe $IpBanService
+                    [void](Remove-ServiceSafe $IpBanService)
                 } elseif (Get-Service $IpBanService -ErrorAction SilentlyContinue) {
                     # servico pre-existente que nao para de pe: desliga o restart automatico
                     # pra nao disputar firewall/sqlite com o processo solto relancado abaixo
@@ -389,7 +730,9 @@ catch {
         }
     } catch {
         Write-Log "ERRO no rollback do IPBan: $($_.Exception.Message)"
-        try { if ($ipbanExe -and (Get-ProcsByPath $ipbanExe).Count -eq 0) { Start-Loose $ipbanExe } } catch {}
+        if (-not $state.IpBanFresh) {
+            try { if ($ipbanExe -and (Get-ProcsByPath $ipbanExe).Count -eq 0) { Start-Loose $ipbanExe } } catch {}
+        }
     }
 
     # Rollback 2 -- Companion, cada passo isolado (falha aqui nao afeta o IPBan)
@@ -398,13 +741,15 @@ catch {
         try { if ($companionExe) { Stop-LooseProcess $companionExe } } catch { Write-Log "rollback: $($_.Exception.Message)" }
         if ($state.CompanionBackup -and (Test-Path $state.CompanionBackup)) {
             try {
-                Copy-Item -Path (Join-Path $state.CompanionBackup "*") -Destination $companionDirReal -Recurse -Force
+                # appsettings.json fica: sem cadastro ele e identico ao do backup; com
+                # cadastro, o token novo e o unico que o central conhece agora.
+                Copy-PackageFiles $state.CompanionBackup $companionDirReal @("appsettings.json")
                 Write-Log "rollback: binarios antigos do CompanionAgent restaurados"
             } catch { Write-Log "ERRO restaurando CompanionAgent: $($_.Exception.Message)" }
         }
         try {
             if ($state.CompanionServiceCreated) {
-                Remove-ServiceSafe $CompanionService
+                [void](Remove-ServiceSafe $CompanionService)
                 if ($state.CompanionWasLoose) { Start-Loose $companionExe }
             } elseif ($state.CompanionServiceExisted) {
                 [void](Start-SvcSafe $CompanionService)
@@ -417,6 +762,7 @@ catch {
 }
 finally {
     if ($stagingRoot -and (Test-Path $stagingRoot)) { Remove-Item $stagingRoot -Recurse -Force -ErrorAction SilentlyContinue }
+    Remove-SensitiveInputs
     if ($gotMutex) { $mutex.ReleaseMutex() }
     $mutex.Dispose()
 }

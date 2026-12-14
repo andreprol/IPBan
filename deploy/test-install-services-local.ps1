@@ -13,6 +13,17 @@
       B. Companion quebra ao subir -> servico IPBan mantido, Companion revertido
       C. IPBan quebra ao subir     -> servico removido, IPBan solto relancado, Companion intocado
       D. ApiToken vazio            -> recusa antes de parar qualquer coisa
+
+    Cenarios novos (instalador rodado via powershell.exe 5.1, como na frota):
+      E. instalacao do zero (sem IPBan/Companion): pacotes via URL file:// + SHA256,
+         cadastro aplicado, override criado, EnrollFile e URLs apagados
+      E2. reinstalacao: override editado preservando Blacklist/Whitelist, token novo
+      F. override ilegivel -> nao sobrescreve, RESULT: OK com aviso
+      H. Uninstall: servicos e regras IPBanTest_* removidos, pastas mantidas, idempotente
+      G. do zero com IPBan quebrado  -> nada fica (servico, regra, processo), arquivos ficam
+      G2. do zero com Companion quebrado -> IPBan saudavel removido tambem
+      I. EnrollFile invalido -> FAIL antes de tudo, arquivo apagado, nada no log
+    Regras de firewall de teste: prefixo IPBanTest_ (desabilitadas, TEST-NET 192.0.2.x).
 #>
 $ErrorActionPreference = "Stop"
 $root = "F:\Temp\ipban-svc-test"
@@ -20,7 +31,13 @@ $ipbanDir = "$root\fakeipban"
 $compDir = "$ipbanDir\CompanionAgent"
 $publish = Join-Path $PSScriptRoot "..\publish\companionagent-svc"
 $installer = Join-Path $PSScriptRoot "install-services.ps1"
-$svcArgs = @{ IpBanDir = $ipbanDir; IpBanServiceName = "IPBanTest"; CompanionServiceName = "IPBanCompanionTest"; LogPath = "$root\install-services.log" }
+$svcArgs = @{ IpBanDir = $ipbanDir; IpBanServiceName = "IPBanTest"; CompanionServiceName = "IPBanCompanionTest"; LogPath = "$root\install-services.log"; FirewallRulePrefix = "IPBanTest_" }
+$ps51 = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+$freshIpBan = "$root\fresh\ipban"
+$freshComp = "$root\fresh\companion"
+$freshArgs = @{ IpBanDir = $freshIpBan; CompanionDir = $freshComp; IpBanServiceName = "IPBanTest"; CompanionServiceName = "IPBanCompanionTest"; LogPath = "$root\install-services.log"; FirewallRulePrefix = "IPBanTest_" }
+$centralUrl = "https://ipban-central.exemplo.invalid"
+$freshMarker = "$freshIpBan\_instalacao-do-zero.pendente"
 $results = @()
 
 function Check([string]$name, [bool]$ok) {
@@ -46,6 +63,7 @@ function Remove-TestEnv {
     }
     Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like "$root\*" } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Get-NetFirewallRule -DisplayName "IPBanTest_*", "IPBanTestKeep" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
     Start-Sleep 2
     if (Test-Path $root) { Remove-Item $root -Recurse -Force }
 }
@@ -84,6 +102,112 @@ function Test-SvcRunning([string]$n) {
 }
 function Get-LastResult { return (Get-Content "$root\install-services.log" -Tail 1) }
 function Test-LogHas([string]$text) { return [bool](Select-String -Path "$root\install-services.log" -Pattern $text -SimpleMatch) }
+function Get-LogCount([string]$text) { return @(Select-String -Path "$root\install-services.log" -Pattern $text -SimpleMatch).Count }
+
+# escrita = WriteData|AppendData|Delete|ChangePermissions|TakeOwnership
+function Test-NoUserWrite([string]$dir) {
+    $writeMask = 0x2 -bor 0x4 -bor 0x10000 -bor 0x40000 -bor 0x80000
+    $userWrite = @((Get-Acl $dir).Access | Where-Object {
+        $_.AccessControlType -eq "Allow" -and
+        $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -in @("S-1-5-11", "S-1-5-32-545", "S-1-1-0") -and
+        (([int]$_.FileSystemRights) -band $writeMask)
+    })
+    return ($userWrite.Count -eq 0)
+}
+
+# ---- helpers dos cenarios novos (E..I) ----
+# Instalador via powershell.exe 5.1 (-File), como a tarefa agendada da frota roda.
+function Invoke-Installer51([hashtable]$a) {
+    $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $installer)
+    foreach ($k in $a.Keys) { $argList += "-$k"; $argList += [string]$a[$k] }
+    & $ps51 @argList | Out-Host
+    return $LASTEXITCODE
+}
+
+# Zip "flat" com separador '/', igual ao build-packages.ps1
+function New-TestZip([string]$srcDir, [string]$zipPath) {
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+    $rootLen = (Resolve-Path $srcDir).Path.TrimEnd('\').Length
+    $zip = [IO.Compression.ZipFile]::Open($zipPath, 'Create')
+    try {
+        foreach ($f in Get-ChildItem $srcDir -Recurse -File) {
+            $rel = $f.FullName.Substring($rootLen + 1).Replace('\', '/')
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $f.FullName, $rel, 'Fastest')
+        }
+    } finally { $zip.Dispose() }
+}
+
+# Pacote "IPBan" falso: CompanionAgent renomeado (mesmo truque dos cenarios A-D) +
+# arquivos que o instalador exige de um pacote IPBan + subpasta pra conferir a extracao.
+function New-FakeIpBanZip([bool]$broken = $false) {
+    $src = "$root\pkg-ipban"
+    if (Test-Path $src) { Remove-Item $src -Recurse -Force }
+    New-Item -ItemType Directory $src -Force | Out-Null
+    Get-ChildItem $publish -File | Copy-Item -Destination $src
+    Rename-Item "$src\CompanionAgent.exe" "DigitalRuby.IPBan.exe"
+    Write-TestSettings $src "token-fake-ipban" $broken
+    Set-Content "$src\DigitalRuby.IPBan.dll" "fake"
+    Set-Content "$src\ipban.config" '<?xml version="1.0"?><configuration><appSettings /></configuration>'
+    New-Item -ItemType Directory "$src\runtimes\sub" -Force | Out-Null
+    Set-Content "$src\runtimes\sub\marker.txt" "marcador"
+    $zip = "$root\ipban-svc.zip"
+    New-TestZip $src $zip
+    return $zip
+}
+
+# Pacote do Companion como o real: com o appsettings.json do publish (token vazio,
+# caminhos C:\Program Files\IPBan) -- o cadastro tem que corrigir tudo.
+function New-FakeCompanionZip([bool]$corrupt = $false) {
+    $src = "$root\pkg-companion"
+    if (Test-Path $src) { Remove-Item $src -Recurse -Force }
+    New-Item -ItemType Directory $src -Force | Out-Null
+    Get-ChildItem $publish -File | Copy-Item -Destination $src
+    if ($corrupt) { [IO.File]::WriteAllBytes("$src\CompanionAgent.dll", [byte[]](1..64)) }
+    $zip = "$root\companionagent-svc.zip"
+    New-TestZip $src $zip
+    return $zip
+}
+
+function New-UrlFile([string]$zip, [string]$name) {
+    $f = "$root\$name"
+    @(([Uri]$zip).AbsoluteUri, (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()) | Set-Content $f -Encoding ASCII
+    return $f
+}
+
+function New-EnrollFile([string]$token, [string]$name = "enroll.json") {
+    $f = "$root\$name"
+    @{ centralUrl = $centralUrl; token = $token } | ConvertTo-Json | Set-Content $f -Encoding ASCII
+    return $f
+}
+
+function New-FreshEnv {
+    Remove-TestEnv
+    New-Item -ItemType Directory $root -Force | Out-Null
+}
+
+# Regra desabilitada, so pra conferir a remocao por prefixo
+function New-DummyRule([string]$displayName) {
+    New-NetFirewallRule -DisplayName $displayName -Direction Inbound -Action Block -RemoteAddress 192.0.2.123 -Enabled False | Out-Null
+}
+function Get-TestRules { return @(Get-NetFirewallRule -DisplayName "IPBanTest_*" -ErrorAction SilentlyContinue) }
+function Get-TestProcs { return @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like "$root\*" }) }
+function Get-OverrideValue([string]$key) {
+    $x = [xml](Get-Content "$freshIpBan\ipban.override.config" -Raw)
+    $n = $x.SelectSingleNode("/configuration/appSettings/add[@key='$key']")
+    if ($n) { return $n.GetAttribute("value") }
+    return $null
+}
+function Get-FreshSettings { return (Get-Content "$freshComp\appsettings.json" -Raw | ConvertFrom-Json).CompanionAgent }
+function New-FreshInstallArgs([string]$token, [bool]$ipbanBroken = $false, [bool]$companionCorrupt = $false) {
+    $a = $freshArgs.Clone()
+    $a.IpBanZipUrlFile = New-UrlFile (New-FakeIpBanZip $ipbanBroken) "ipban-url.txt"
+    $a.CompanionZipUrlFile = New-UrlFile (New-FakeCompanionZip $companionCorrupt) "companion-url.txt"
+    $a.EnrollFile = New-EnrollFile $token
+    $a.StabilitySeconds = 8
+    return $a
+}
 
 try {
     # ---------------- A. caminho feliz ----------------
@@ -154,6 +278,117 @@ try {
     Check "D: recusou (RESULT: FAIL ApiToken)" ($LASTEXITCODE -eq 1 -and (Get-LastResult) -match "ApiToken")
     Check "D: IPBan solto intocado (mesmo PID)" ([bool]($pids.ipban -and (Get-Process -Id $pids.ipban -ErrorAction SilentlyContinue)))
     Check "D: nenhum servico criado" (-not (Get-Service "IPBanTest", "IPBanCompanionTest" -ErrorAction SilentlyContinue))
+
+    # ---------------- E. instalacao do zero ----------------
+    Write-Host "`n== E. instalacao do zero (powershell.exe 5.1) ==" -ForegroundColor Cyan
+    New-FreshEnv
+    $tokA = "ipbm_TesteTokenA_" + [guid]::NewGuid().ToString("N")
+    $a = New-FreshInstallArgs $tokA
+    $rc = Invoke-Installer51 $a
+    Check "E: saiu com 0 / RESULT: OK do zero" ($rc -eq 0 -and (Get-LastResult) -match "RESULT: OK.*do zero")
+    foreach ($n in "IPBanTest", "IPBanCompanionTest") {
+        $s = Get-CimInstance Win32_Service -Filter "Name='$n'"
+        Check "E: $n Running / Auto / LocalSystem" ([bool]($s -and $s.State -eq "Running" -and $s.StartMode -eq "Auto" -and $s.StartName -eq "LocalSystem"))
+    }
+    Check "E: IPBan extraido com subpastas" ((Test-Path "$freshIpBan\DigitalRuby.IPBan.exe") -and (Test-Path "$freshIpBan\runtimes\sub\marker.txt"))
+    Check "E: Companion extraido na -CompanionDir" (Test-Path "$freshComp\CompanionAgent.exe")
+    $cfg = Get-FreshSettings
+    Check "E: appsettings com token/URL/IpBanDirectory/IpBanSqlitePath do cadastro" ($cfg.ApiToken -eq $tokA -and $cfg.CentralServerBaseUrl -eq $centralUrl -and
+        $cfg.IpBanDirectory -eq $freshIpBan -and $cfg.IpBanSqlitePath -eq "$freshIpBan\ipban.sqlite")
+    Check "E: outras chaves do appsettings mantidas" ($cfg.HeartbeatIntervalSeconds -eq 30)
+    Check "E: EnrollFile e arquivos de URL apagados" (-not (Test-Path $a.EnrollFile) -and -not (Test-Path $a.IpBanZipUrlFile) -and -not (Test-Path $a.CompanionZipUrlFile))
+    Check "E: token nunca no log" (-not (Test-LogHas $tokA))
+    Check "E: override criado (2 chaves false, Blacklist vazia)" ((Get-OverrideValue "UseDefaultBannedIPAddressHandler") -eq "false" -and
+        (Get-OverrideValue "ProcessInternalIPAddresses") -eq "false" -and (Get-OverrideValue "Blacklist") -eq "")
+    Check "E: marcador de instalacao do zero removido no sucesso" (-not (Test-Path $freshMarker))
+    Check "E: pastas novas sem escrita pra Usuarios" ((Test-NoUserWrite $freshIpBan) -and (Test-NoUserWrite $freshComp))
+    Check "E: staging limpo" (-not (Get-ChildItem $freshIpBan -Directory -Filter "_staging-*"))
+
+    # ---------------- E2. reinstalacao ----------------
+    Write-Host "`n== E2. reinstalacao (override preservado, token novo) ==" -ForegroundColor Cyan
+    @('<?xml version="1.0"?>', '<configuration>', '  <appSettings>',
+      '    <add key="UseDefaultBannedIPAddressHandler" value="true" />',
+      '    <add key="Blacklist" value="203.0.113.5,203.0.113.6" />',
+      '    <add key="Whitelist" value="198.51.100.7" />',
+      '  </appSettings>', '</configuration>') | Set-Content "$freshIpBan\ipban.override.config" -Encoding ASCII
+    $tokB = "ipbm_TesteTokenB_" + [guid]::NewGuid().ToString("N")
+    $a = New-FreshInstallArgs $tokB
+    $a.StabilitySeconds = 5
+    $rc = Invoke-Installer51 $a
+    Check "E2: saiu com 0 / RESULT: OK (nao do zero)" ($rc -eq 0 -and (Get-LastResult) -match "RESULT: OK" -and (Get-LastResult) -notmatch "do zero")
+    Check "E2: chaves impostas (true->false, ausente inserida)" ((Get-OverrideValue "UseDefaultBannedIPAddressHandler") -eq "false" -and (Get-OverrideValue "ProcessInternalIPAddresses") -eq "false")
+    Check "E2: Blacklist e Whitelist preservadas" ((Get-OverrideValue "Blacklist") -eq "203.0.113.5,203.0.113.6" -and (Get-OverrideValue "Whitelist") -eq "198.51.100.7")
+    Check "E2: token novo aplicado" ((Get-FreshSettings).ApiToken -eq $tokB)
+    Check "E2: EnrollFile apagado / token fora do log" (-not (Test-Path $a.EnrollFile) -and -not (Test-LogHas $tokB))
+    Check "E2: IPBan nao reextraido (ja instalado)" ((Get-LogCount "pacote do IPBan extraido") -eq 1)
+    Check "E2: Companion atualizado com backup" ([bool](Get-ChildItem $freshIpBan -Directory -Filter "_backup-companion-*"))
+    Check "E2: servicos rodando" ((Test-SvcRunning "IPBanTest") -and (Test-SvcRunning "IPBanCompanionTest"))
+
+    # ---------------- F. override ilegivel ----------------
+    Write-Host "`n== F. override ilegivel ==" -ForegroundColor Cyan
+    $ov = "$freshIpBan\ipban.override.config"
+    Set-Content $ov '<configuration><appSettings><add key="Blacklist" value="203.0.113.5" />' -NoNewline -Encoding ASCII
+    $hashBefore = (Get-FileHash $ov).Hash
+    $a = $freshArgs.Clone(); $a.StabilitySeconds = 5
+    $rc = Invoke-Installer51 $a
+    Check "F: saiu com 0 / RESULT: OK com aviso" ($rc -eq 0 -and (Get-LastResult) -match "RESULT: OK.*aviso")
+    Check "F: override ilegivel intocado (mesmo hash)" ((Get-FileHash $ov).Hash -eq $hashBefore)
+    Check "F: log registra o override ilegivel" (Test-LogHas "ilegivel, NAO alterado")
+
+    # ---------------- H. Uninstall ----------------
+    Write-Host "`n== H. Uninstall ==" -ForegroundColor Cyan
+    New-DummyRule "IPBanTest_Block_0"
+    New-DummyRule "IPBanTest_GlobalBlacklist"
+    New-DummyRule "IPBanTestKeep"
+    $u = $freshArgs.Clone(); $u.Action = "Uninstall"; $u.EnrollFile = New-EnrollFile "ipbm_TesteTokenU" "enroll-u.json"
+    $rc = Invoke-Installer51 $u
+    Check "H: saiu com 0 / RESULT: OK uninstalled" ($rc -eq 0 -and (Get-LastResult) -match "RESULT: OK uninstalled")
+    Check "H: servicos removidos" (-not (Get-Service "IPBanTest", "IPBanCompanionTest" -ErrorAction SilentlyContinue))
+    Check "H: regras IPBanTest_* removidas" ((Get-TestRules).Count -eq 0)
+    Check "H: regra fora do prefixo intocada" ([bool](Get-NetFirewallRule -DisplayName "IPBanTestKeep" -ErrorAction SilentlyContinue))
+    Check "H: pastas e log mantidos" ((Test-Path "$freshIpBan\DigitalRuby.IPBan.exe") -and (Test-Path "$freshComp\appsettings.json") -and (Test-Path "$root\install-services.log"))
+    Check "H: nenhum processo de teste rodando" ((Get-TestProcs).Count -eq 0)
+    Check "H: EnrollFile apagado tambem no Uninstall" (-not (Test-Path $u.EnrollFile))
+    $u.Remove("EnrollFile")
+    $rc = Invoke-Installer51 $u
+    Check "H: 2o Uninstall (nada instalado) OK" ($rc -eq 0 -and (Get-LastResult) -match "RESULT: OK uninstalled")
+
+    # ---------------- G. do zero, IPBan quebra ----------------
+    Write-Host "`n== G. do zero com IPBan quebrado ==" -ForegroundColor Cyan
+    New-FreshEnv
+    New-DummyRule "IPBanTest_Block_0"
+    $tokG = "ipbm_TesteTokenG_" + [guid]::NewGuid().ToString("N")
+    $a = New-FreshInstallArgs $tokG -ipbanBroken $true
+    $rc = Invoke-Installer51 $a
+    Check "G: saiu com 1 / RESULT: FAIL" ($rc -eq 1 -and (Get-LastResult) -match "RESULT: FAIL")
+    Check "G: nenhum servico ficou" (-not (Get-Service "IPBanTest", "IPBanCompanionTest" -ErrorAction SilentlyContinue))
+    Check "G: regras IPBanTest_* removidas" ((Get-TestRules).Count -eq 0)
+    Check "G: nenhum processo rodando (IPBan nao relancado solto)" ((Get-TestProcs).Count -eq 0 -and -not (Test-LogHas "processo solto relancado"))
+    Check "G: arquivos mantidos pra diagnostico + marcador pendente" ((Test-Path "$freshIpBan\DigitalRuby.IPBan.exe") -and (Test-Path $freshMarker))
+    Check "G: EnrollFile apagado na falha / token fora do log" (-not (Test-Path $a.EnrollFile) -and -not (Test-LogHas $tokG))
+
+    # ---------------- G2. do zero, Companion quebra ----------------
+    Write-Host "`n== G2. do zero com Companion quebrado ==" -ForegroundColor Cyan
+    New-FreshEnv
+    New-DummyRule "IPBanTest_Block_0"
+    $a = New-FreshInstallArgs ("ipbm_TesteTokenG2_" + [guid]::NewGuid().ToString("N")) -companionCorrupt $true
+    $rc = Invoke-Installer51 $a
+    Check "G2: saiu com 1 / RESULT: FAIL" ($rc -eq 1 -and (Get-LastResult) -match "RESULT: FAIL")
+    Check "G2: servico IPBan removido mesmo saudavel (maquina volta sem IPBan)" (-not (Get-Service "IPBanTest" -ErrorAction SilentlyContinue))
+    Check "G2: servico Companion removido" (-not (Get-Service "IPBanCompanionTest" -ErrorAction SilentlyContinue))
+    Check "G2: regras IPBanTest_* removidas" ((Get-TestRules).Count -eq 0)
+    Check "G2: nenhum processo rodando" ((Get-TestProcs).Count -eq 0)
+
+    # ---------------- I. EnrollFile invalido ----------------
+    Write-Host "`n== I. EnrollFile invalido ==" -ForegroundColor Cyan
+    New-FreshEnv
+    $a = New-FreshInstallArgs "ipbm_descartado"
+    Set-Content $a.EnrollFile '{ "centralUrl": "https://x.invalid", "token": "ipbm_SEGREDO_NAO_LOGAR' -Encoding ASCII
+    $rc = Invoke-Installer51 $a
+    Check "I: saiu com 1 / RESULT: FAIL EnrollFile" ($rc -eq 1 -and (Get-LastResult) -match "RESULT: FAIL EnrollFile")
+    Check "I: EnrollFile e URLs apagados" (-not (Test-Path $a.EnrollFile) -and -not (Test-Path $a.IpBanZipUrlFile) -and -not (Test-Path $a.CompanionZipUrlFile))
+    Check "I: conteudo do EnrollFile fora do log" (-not (Test-LogHas "SEGREDO_NAO_LOGAR"))
+    Check "I: nada criado (pasta, servico)" (-not (Test-Path $freshIpBan) -and -not (Get-Service "IPBanTest", "IPBanCompanionTest" -ErrorAction SilentlyContinue))
 }
 catch {
     Check "excecao no teste: $($_.Exception.Message)" $false
@@ -163,5 +398,9 @@ finally {
     Remove-TestEnv
     $results | ConvertTo-Json | Set-Content "F:\Temp\ipban-svc-test-results.json" -Encoding UTF8
     $fail = @($results | Where-Object { -not $_.ok }).Count
+    $results | Group-Object { ($_.teste -split ':')[0] } | ForEach-Object {
+        $f = @($_.Group | Where-Object { -not $_.ok }).Count
+        Write-Host ("  cenario {0}: {1}/{2} OK" -f $_.Name, ($_.Count - $f), $_.Count)
+    }
     Write-Host "`n$($results.Count - $fail)/$($results.Count) OK. Servicos de teste removidos. Resultado em F:\Temp\ipban-svc-test-results.json"
 }
