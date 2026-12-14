@@ -121,6 +121,57 @@ Get-Service IPBan, IPBanCompanion -ErrorAction SilentlyContinue | ForEach-Object
 "--- tarefa ---"
 $tk = Get-ScheduledTask -TaskName "IPBanSaaS-InstallServices" -ErrorAction SilentlyContinue
 if ($tk) { "estado: {0} | ultimo resultado: {1}" -f $tk.State, (Get-ScheduledTaskInfo $tk).LastTaskResult }
+"--- lista negra ---"
+$svc = Get-CimInstance Win32_Service -Filter "Name='IPBanCompanion'" -ErrorAction SilentlyContinue
+if ($svc) {
+    $cdir = Split-Path ($svc.PathName -replace '"', '')
+    $cj = Get-Content (Join-Path $cdir "appsettings.json") -Raw | ConvertFrom-Json
+    $ipdir = $cj.CompanionAgent.IpBanDirectory
+    "IpBanDirectory do Companion: {0} (existe={1})" -f $ipdir, (Test-Path $ipdir)
+    $ov = Join-Path $ipdir "ipban.override.config"
+    if (Test-Path $ov) {
+        $ovx = [xml](Get-Content $ov -Raw)
+        $bl = ($ovx.configuration.appSettings.add | Where-Object { $_.key -eq "Blacklist" }).value
+        "override: {0} | Blacklist: {1} IPs" -f (Get-Item $ov).LastWriteTime, @("$bl" -split "," | Where-Object { $_ }).Count
+    } else { "override nao existe em $ov" }
+    # Quem segura o override aberto (Restart Manager do Windows, so leitura).
+    Add-Type -TypeDefinition @"
+using System; using System.Runtime.InteropServices; using System.Collections.Generic;
+public static class RmProbe {
+  [StructLayout(LayoutKind.Sequential)] struct UNIQUE_PROCESS { public int pid; public System.Runtime.InteropServices.ComTypes.FILETIME t; }
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct INFO {
+    public UNIQUE_PROCESS p; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string app;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string svc; public int type; public int status; public uint sess; [MarshalAs(UnmanagedType.Bool)] public bool restartable; }
+  [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)] static extern int RmStartSession(out uint h, int f, string key);
+  [DllImport("rstrtmgr.dll")] static extern int RmEndSession(uint h);
+  [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)] static extern int RmRegisterResources(uint h, uint n, string[] files, uint a, IntPtr b, uint c, string[] d);
+  [DllImport("rstrtmgr.dll")] static extern int RmGetList(uint h, out uint need, ref uint n, [In, Out] INFO[] infos, ref uint reason);
+  public static string Who(string path) {
+    uint h; if (RmStartSession(out h, 0, Guid.NewGuid().ToString()) != 0) return "RmStartSession falhou";
+    try {
+      RmRegisterResources(h, 1, new[] { path }, 0, IntPtr.Zero, 0, null);
+      uint need = 0, n = 0, reason = 0; RmGetList(h, out need, ref n, null, ref reason);
+      if (need == 0) return "ninguem";
+      var arr = new INFO[need]; n = need; RmGetList(h, out need, ref n, arr, ref reason);
+      var r = new List<string>(); foreach (var i in arr) r.Add(i.app + " (pid " + i.p.pid + (i.svc != "" ? ", servico " + i.svc : "") + ")");
+      return string.Join("; ", r);
+    } finally { RmEndSession(h); }
+  }
+}
+"@ -ErrorAction SilentlyContinue
+    "override aberto por: {0}" -f [RmProbe]::Who($ov)
+    "atributos do override: {0}" -f (Get-Item $ov -Force).Attributes
+}
+# Regras criadas pelo IPBan via COM: o nome fica no DisplayName (Name e um GUID).
+$rules = @(Get-NetFirewallRule -DisplayName "IPBan_GlobalBlacklist*" -ErrorAction SilentlyContinue)
+$ruleInfo = $rules | ForEach-Object {
+    $n = @(($_ | Get-NetFirewallAddressFilter).RemoteAddress).Count
+    "{0}={1} IPs ({2}, {3})" -f $_.DisplayName, $n, $_.Action, $(if ($_.Enabled -eq 'True') { 'ativa' } else { 'DESATIVADA' })
+}
+"regras de firewall GlobalBlacklist: {0} -- {1}" -f $rules.Count, ($ruleInfo -join "; ")
+Get-WinEvent -FilterHashtable @{ LogName = "Application"; StartTime = (Get-Date).AddHours(-2) } -MaxEvents 400 -ErrorAction SilentlyContinue |
+    Where-Object { $_.ProviderName -match "Companion" -and $_.Level -le 3 } | Select-Object -First 3 |
+    ForEach-Object { "[{0}] {1}" -f $_.TimeCreated, (($_.Message -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch '^(Category|EventId):' } | Select-Object -First 8) -join " / ") }
 '@
     return
 }
