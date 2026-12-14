@@ -78,6 +78,18 @@ if (Test-Path $log) { Get-Content $log -Tail 25 } else { "install-services.log a
 Get-CimInstance Win32_Process -Filter "Name='DigitalRuby.IPBan.exe' OR Name='CompanionAgent.exe'" | ForEach-Object { "{0} PID {1} desde {2}: {3}" -f $_.Name, $_.ProcessId, $_.CreationDate, $_.ExecutablePath }
 $lf = "C:\IPBan\logfile.txt"
 if (Test-Path $lf) { "logfile.txt ultima escrita: {0}" -f (Get-Item $lf).LastWriteTime }
+"--- arquivos ---"
+"IPBan exe em C:\IPBan: {0}" -f (Test-Path "C:\IPBan\DigitalRuby.IPBan.exe")
+$roots = @("C:\IPBan", "C:\CompanionAgent", "C:\bruno-deploy", "C:\IPBanSaaS", "C:\Program Files") + @(Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue | ForEach-Object { "$($_.FullName)\Desktop"; "$($_.FullName)\Downloads" })
+foreach ($r in $roots) {
+    if (-not (Test-Path $r)) { continue }
+    Get-ChildItem $r -Filter "CompanionAgent.exe" -Recurse -Depth 3 -ErrorAction SilentlyContinue | ForEach-Object {
+        $cfg = Join-Path $_.DirectoryName "appsettings.json"
+        $tok = $null; $url = $null
+        if (Test-Path $cfg) { $j = Get-Content $cfg -Raw | ConvertFrom-Json; $tok = $j.CompanionAgent.ApiToken; $url = $j.CompanionAgent.CentralServerBaseUrl }
+        "Companion: {0} | {1:N1} MB | appsettings={2} | token={3} chars | central={4}" -f $_.FullName, ($_.Length/1MB), (Test-Path $cfg), ("$tok").Length, $url
+    }
+}
 "--- servicos ---"
 Get-Service IPBan, IPBanCompanion -ErrorAction SilentlyContinue | ForEach-Object { "{0}: {1} ({2})" -f $_.Name, $_.Status, $_.StartType }
 "--- tarefa ---"
