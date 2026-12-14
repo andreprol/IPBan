@@ -96,7 +96,19 @@ EOF
 systemctl daemon-reload
 systemctl enable -q --now ipban-central
 systemctl restart ipban-central
-systemctl reload caddy || systemctl restart caddy
+
+# HTTPS so com DNS ja apontando pra esta VM: Caddy tentando certificado antes do
+# DNS existir queima o limite do Let's Encrypt (5 validacoes falhas/hora -> 429,
+# aconteceu no 1o provisionamento 14/12). Sem DNS: Caddy fica parado, rodar de novo depois.
+MYIP="$(curl -s --max-time 10 https://api.ipify.org || true)"
+DNSIP="$(getent ahostsv4 "$HOST" | awk 'NR==1{print $1}')"
+if [[ -n "$MYIP" && "$MYIP" == "$DNSIP" ]]; then
+  systemctl enable -q caddy
+  systemctl reload caddy || systemctl restart caddy
+else
+  systemctl stop caddy
+  echo "AVISO: $HOST resolve pra '${DNSIP:-nada}', VM e '$MYIP' -- Caddy parado. Crie o registro A e rode este script de novo."
+fi
 sleep 3
 systemctl is-active ipban-central caddy postgresql
 curl -s -o /dev/null -w "local /api/heartbeat sem token -> HTTP %{http_code}\n" -X POST http://127.0.0.1:3000/api/heartbeat
