@@ -2,11 +2,13 @@ const path = require('path');
 const express = require('express');
 const heartbeatRouter = require('./routes/heartbeat');
 const blocklistRouter = require('./routes/blocklist');
+const machinesRouter = require('./routes/machines');
 
 const app = express();
 // /api/sites antes do express.json global: a rota tem limite de corpo proprio (1MB)
 // pra lista negra; o parser global (100KB) recusaria listas grandes antes dela.
 app.use('/api/sites', blocklistRouter);
+app.use('/api/sites', machinesRouter);
 app.use(express.json());
 app.use('/api/heartbeat', heartbeatRouter);
 

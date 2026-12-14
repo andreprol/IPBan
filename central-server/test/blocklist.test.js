@@ -38,8 +38,8 @@ beforeAll(async () => {
     [tenant.rows[0].id, hashApiKey(API_KEY), other.rows[0].id, hashApiKey(OTHER_TENANT_KEY)]
   );
   const machine = await pool.query(
-    `INSERT INTO machine (site_id, hostname, api_token) VALUES ($1, 'BRUNO-TEST', $2) RETURNING id`,
-    [site.rows[0].id, MACHINE_TOKEN]
+    `INSERT INTO machine (site_id, hostname, api_token_hash) VALUES ($1, 'BRUNO-TEST', $2) RETURNING id`,
+    [site.rows[0].id, hashApiKey(MACHINE_TOKEN)]
   );
   machineId = machine.rows[0].id;
 });

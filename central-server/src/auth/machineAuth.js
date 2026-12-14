@@ -1,4 +1,5 @@
 const { pool } = require('../db/pool');
+const { hashApiKey } = require('./tenantAuth');
 
 async function machineAuth(req, res, next) {
   const header = req.headers.authorization || '';
@@ -9,8 +10,8 @@ async function machineAuth(req, res, next) {
 
   try {
     const { rows } = await pool.query(
-      'SELECT id FROM machine WHERE api_token = $1',
-      [token]
+      'SELECT id FROM machine WHERE api_token_hash = $1',
+      [hashApiKey(token)]
     );
     if (rows.length === 0) {
       return res.status(401).json({ error: 'invalid token' });

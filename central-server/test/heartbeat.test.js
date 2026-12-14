@@ -1,6 +1,7 @@
 const request = require('supertest');
 const { pool } = require('../src/db/pool');
 const { migrate } = require('../src/db/migrate');
+const { hashApiKey } = require('../src/auth/tenantAuth');
 const app = require('../src/app');
 
 let machineId;
@@ -16,8 +17,8 @@ beforeAll(async () => {
     [tenant.rows[0].id]
   );
   const machine = await pool.query(
-    `INSERT INTO machine (site_id, hostname, api_token) VALUES ($1, 'AUXILIAR-ASS', $2) RETURNING id`,
-    [site.rows[0].id, apiToken]
+    `INSERT INTO machine (site_id, hostname, api_token_hash) VALUES ($1, 'AUXILIAR-ASS', $2) RETURNING id`,
+    [site.rows[0].id, hashApiKey(apiToken)]
   );
   machineId = machine.rows[0].id;
 });
