@@ -14,6 +14,13 @@ public class Worker(
 {
     private long _cursor = 0;
 
+    // Como serviço, LogError vai pro Event Log (Application). Com o central fora do
+    // ar, logar toda falha (a cada 15-30s) inundaria o log da máquina da loja e
+    // empurraria eventos reais pra fora. Loga a 1ª falha e depois 1 a cada
+    // FailureLogEvery seguidas; a recuperação também é logada.
+    private const int FailureLogEvery = 40;
+    private int _consecutiveFailures = 0;
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var intervalSeconds = configuration.GetValue("CompanionAgent:HeartbeatIntervalSeconds", 30);
@@ -65,6 +72,12 @@ public class Worker(
                     _cursor = newBans.Max(b => b.BanDateUnix);
                 }
 
+                if (_consecutiveFailures > 0)
+                {
+                    logger.LogWarning("heartbeat recuperado após {Falhas} falhas seguidas", _consecutiveFailures);
+                    _consecutiveFailures = 0;
+                }
+
                 logger.LogInformation(
                     "heartbeat ok: {BansReportados} bans reportados, {ComandosRecebidos} comandos recebidos",
                     newBans.Count, response.Commands.Count
@@ -76,7 +89,17 @@ public class Worker(
                 // cai aqui e fica tentando de novo a cada intervalo, pra sempre, sem escalonar —
                 // não existe infra de alerta ainda. Aceito por agora; revisitar se causar
                 // confusão real (ex: máquina "muda" sem ninguém notar).
-                logger.LogError(ex, "falha no heartbeat — IPBan continua protegendo local independente disso");
+                _consecutiveFailures++;
+                if (_consecutiveFailures == 1 || _consecutiveFailures % FailureLogEvery == 0)
+                {
+                    logger.LogError(ex,
+                        "falha no heartbeat ({Falhas} seguidas) — IPBan continua protegendo local independente disso",
+                        _consecutiveFailures);
+                }
+                else
+                {
+                    logger.LogDebug(ex, "falha no heartbeat ({Falhas} seguidas)", _consecutiveFailures);
+                }
             }
 
             await Task.Delay(TimeSpan.FromSeconds(intervalSeconds), stoppingToken);

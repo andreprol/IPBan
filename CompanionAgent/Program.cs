@@ -1,7 +1,19 @@
 using System.Net.Http;
 using CompanionAgent;
 
-var builder = Host.CreateApplicationBuilder(args);
+// ContentRoot fixo na pasta do exe: rodando como Serviço do Windows o diretório
+// atual é C:\Windows\System32, e o appsettings.json (com ApiToken/URL) não seria
+// achado lá -- o agent subiria sem config e morreria no primeiro resolve.
+var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings
+{
+    Args = args,
+    ContentRootPath = AppContext.BaseDirectory,
+});
+
+// Serviço do Windows (pendência 5, 07/12/2026): antes rodava como processo solto
+// e parava ao fechar a janela/logoff/reboot. Fora do SCM (console) isto é no-op,
+// então rodar o exe direto pra debug continua funcionando igual.
+builder.Services.AddWindowsService(options => options.ServiceName = "IPBanCompanion");
 
 builder.Services.AddHttpClient<HeartbeatClient>((sp, client) =>
 {
@@ -30,8 +42,13 @@ builder.Services.AddSingleton(sp =>
     // toda chamada a SendAsync lançava InvalidOperationException ("BaseAddress
     // must be set"), o agent nunca conseguia reportar heartbeat de verdade.
     var httpClient = sp.GetRequiredService<IHttpClientFactory>().CreateClient(nameof(HeartbeatClient));
-    var apiToken = Environment.GetEnvironmentVariable("COMPANIONAGENT_APITOKEN")
-        ?? builder.Configuration["CompanionAgent:ApiToken"]
+    // String vazia conta como ausente: o appsettings.json versionado vem com
+    // "ApiToken": "" e "??" só pega null -- o agent subiria e tomaria 401 pra sempre.
+    var apiToken = new[]
+    {
+        Environment.GetEnvironmentVariable("COMPANIONAGENT_APITOKEN"),
+        builder.Configuration["CompanionAgent:ApiToken"],
+    }.FirstOrDefault(t => !string.IsNullOrWhiteSpace(t))
         ?? throw new InvalidOperationException("ApiToken não configurado");
     return new HeartbeatClient(httpClient, apiToken);
 });
