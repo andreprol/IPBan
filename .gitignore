@@ -21,3 +21,6 @@ node_modules/
 .env
 .env.*
 publish/
+
+# Inventario da frota gerado pelo dispatch-install-services.ps1 (hostnames/IPs reais)
+deploy/inventory-*.csv

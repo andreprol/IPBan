@@ -1,83 +1,338 @@
 <#
 .SYNOPSIS
-    Dispara install-services.ps1 numa maquina da frota, 100% em segundo plano.
+    Inventario, instalacao, status e desinstalacao do IPBan + CompanionAgent na
+    frota, por maquina, por loja ou em todas as lojas, 100% em segundo plano.
 
 .DESCRIPTION
-    Roda no PC do Andre (nao na maquina alvo). Fluxo:
-      Install:
-        1. Zipa o publish self-contained do CompanionAgent (sem appsettings.json --
-           a maquina mantem o dela, com ApiToken/URL).
-        2. Sobe install-services.ps1 + zip pro Blob (dtmanagerdr/deploy), SAS de 2h.
-        3. Via canal run_powershell do Delirio Manager (POST /api/machines/:id/run,
-           X-Admin-Secret), a maquina baixa o script e registra uma tarefa agendada
-           one-shot como SYSTEM que roda a instalacao. O comando volta em segundos:
-           o canal mata o PowerShell em 30s, a tarefa agendada nao depende dele.
-           Nada aparece na tela do usuario (sem janela, sem reboot, sem logoff).
-      Status:
-        Le o final de C:\IPBan\install-services.log + estado dos 2 servicos.
-
+    Roda no PC do Andre (nao na maquina alvo). Fala com a maquina pelo canal
+    run_powershell do Delirio Manager (POST /api/machines/:id/run, X-Admin-Secret).
     Precisa rodar no terminal do Andre: o hook de seguranca bloqueia o Claude Code
     de ler .secrets\admin-secret.txt e chamar a API do Delirio Manager.
 
+    Selecao de alvos (uma das tres):
+      -Hostname <regex>   exatamente 1 maquina (padrao -Action Install, como antes)
+      -Location <loja>    todas as maquinas daquela loja (nome ou key, sem acento ok)
+      -All                todas as lojas
+    Sempre excluidas: localidade que nao e uma das 10 lojas (Manutencao,
+    Temporario, vazia...), mesmo se -Hostname bater. Loja comparada NORMALIZADA
+    (trim, sem acento, minusculas). Offline -> lista "pendentes" no fim, sem erro.
+    -BohFirst poe hostnames com "BOH" primeiro; -Max N limita o lote (padrao 10).
+    Com -Location/-All o -Action e obrigatorio.
+
+    Acoes:
+      Inventory  so leitura: firewall (perfis ligados), disco livre C:, RAM, Windows,
+                 IPBan/RDPGuard presentes, porta 3389 escutando. Grava
+                 deploy\inventory-<data>.csv (gitignored) e lista quem NAO esta apto.
+      Install    por maquina: (1) sonda se o Companion ja tem token; (2) sem token
+                 (ou -Reenroll): cadastra no central (POST /api/sites/<key>/machines,
+                 chave do tenant lida do Key Vault, nunca impressa) e entrega o
+                 token num blob proprio da maquina (SAS leitura 2h) -- o token
+                 NUNCA vai na linha de comando enviada a maquina (fica no historico
+                 do Delirio); (3) a maquina cria C:\Windows\Temp\ipban-install-<guid>
+                 (ACL so SYSTEM+Administradores, dono Administradores), baixa o
+                 instalador + arquivos de entrada, confere o SHA256 do instalador e
+                 registra uma tarefa SYSTEM one-shot que roda install-services.ps1.
+                 O blob do token e apagado assim que a maquina confirma o download
+                 (ou no fim da execucao, de qualquer jeito).
+      Status     com -Hostname: saida detalhada; em lote: 1 linha por maquina.
+      Uninstall  dispara o instalador com -Action Uninstall (mesmo mecanismo).
+      SetCentralUrl  troca CentralServerBaseUrl do Companion e reinicia o servico.
+
+    -DryRun: lista alvos, exclusoes, loja de cada um e os passos, SEM rede alem do
+    GET /api/machines (com -MachinesJsonPath, nem isso: le um JSON local).
+
+    Pacotes: publish\ipban-svc.zip e publish\companionagent-svc.zip gerados por
+    deploy\build-packages.ps1 (SHA256 calculado aqui, na hora do disparo).
+
+    ASCII puro de proposito: PowerShell 5.1 le .ps1 sem BOM como ANSI.
+
 .EXAMPLE
-    .\dispatch-install-services.ps1 -Hostname "BRUNO"
-    .\dispatch-install-services.ps1 -Hostname "BRUNO" -Action Status
+    .\dispatch-install-services.ps1 -All -Action Inventory -Max 500
+.EXAMPLE
+    .\dispatch-install-services.ps1 -Hostname "^ASS-BOH$" -Action Install
+.EXAMPLE
+    .\dispatch-install-services.ps1 -Location "Gavea" -Action Status -Max 50
+.EXAMPLE
+    .\dispatch-install-services.ps1 -Location tijuca -Action Install -BohFirst -Max 3 -DryRun
+.EXAMPLE
+    .\dispatch-install-services.ps1 -All -Action Install -DryRun -MachinesJsonPath .\test-machines-fixture.json
 #>
+[CmdletBinding(DefaultParameterSetName = "Hostname")]
 param(
-    [Parameter(Mandatory)][string]$Hostname,
-    [ValidateSet("Install", "Status", "SetCentralUrl")][string]$Action = "Install",
-    # SetCentralUrl: troca o CentralServerBaseUrl do appsettings.json do Companion e reinicia o servico
+    [Parameter(Mandatory, ParameterSetName = "Hostname")][string]$Hostname,
+    [Parameter(Mandatory, ParameterSetName = "Location")][string]$Location,
+    [Parameter(Mandatory, ParameterSetName = "All")][switch]$All,
+    [ValidateSet("Inventory", "Install", "Status", "Uninstall", "SetCentralUrl")][string]$Action = "Install",
+    [switch]$BohFirst,
+    [ValidateRange(1, 1000)][int]$Max = 10,
+    # Recadastra (gira o token) mesmo se o Companion ja tiver token funcionando
+    [switch]$Reenroll,
+    [switch]$DryRun,
+    # So com -DryRun: resposta falsa de /api/machines (array JSON) pra testar offline
+    [string]$MachinesJsonPath,
+    # SetCentralUrl: novo CentralServerBaseUrl do appsettings.json do Companion
     [ValidatePattern('^https://[A-Za-z0-9.-]+$')][string]$CentralUrl,
+    # Central do IPBan SaaS (cadastro + URL gravada no appsettings da maquina)
+    [ValidatePattern('^https://[A-Za-z0-9.-]+$')][string]$CentralBaseUrl = "https://ipban.softwareinovations.com.br",
     # Pasta do CompanionAgent NA MAQUINA ALVO, quando ele nao esta rodando (sem
     # processo o instalador nao descobre sozinho). Bruno: C:\CompanionAgent.
-    [ValidatePattern('^[A-Za-z]:\\[^"%&]*$')][string]$CompanionDir,
-    [string]$CompanionPublishDir = (Join-Path $PSScriptRoot "..\publish\companionagent-svc"),
+    # Sem aspas/apostrofo/%/&/$/crase: o valor vai dentro do script remoto.
+    [ValidatePattern('^[A-Za-z]:\\[^"''%&`$\r\n]*$')][string]$CompanionDir,
+    # Padrao: ..\publish (resolvido no corpo: no PS 5.1 $PSScriptRoot vem vazio no param)
+    [string]$PackageDir,
     [string]$ServidorURL = "https://dt-manager.brazilsouth.cloudapp.azure.com",
     [string]$StorageAccount = "dtmanagerdr",
     [string]$Container = "deploy",
-    [string]$AdminSecretPath = "F:\RichClub\.secrets\admin-secret.txt"
+    [string]$AdminSecretPath = "F:\RichClub\.secrets\admin-secret.txt",
+    [string]$KeyVault = "kv-dt-manager",
+    [string]$KeyVaultSecret = "IPBAN-SAAS-API-KEY",
+    # Chamadas simultaneas ao run_powershell (Inventory/Status/sondagem). ~130
+    # simultaneas ja deram 500 no servidor (05/11/2026).
+    [ValidateRange(1, 10)][int]$Throttle = 5
 )
 
 $ErrorActionPreference = "Stop"
+if (-not $PackageDir) { $PackageDir = Join-Path $PSScriptRoot "..\publish" }
+$TaskName = "IPBanSaaS-InstallServices"
 
-# 1. Maquina alvo: regex sobre hostname, tem que bater em exatamente 1
-$machines = Invoke-RestMethod -Uri "$ServidorURL/api/machines" -TimeoutSec 15
-$targets = @($machines | Where-Object { $_.hostname -match $Hostname })
-if ($targets.Count -ne 1) {
-    $targets | ForEach-Object { Write-Host "  - $($_.hostname) ($($_.location)) $($_.status)" }
-    throw "-Hostname '$Hostname' bateu em $($targets.Count) maquinas; precisa ser exatamente 1"
+# Lojas = os 10 "name" de server/config/pfsenseStores.js do Delirio, ja
+# NORMALIZADOS (trim, sem acento, minusculas) -- este arquivo e ASCII puro.
+# Key da loja no Delirio == site_key no central.
+$Stores = @(
+    [pscustomobject]@{ Key = "assembleia";         Norm = "assembleia" }
+    [pscustomobject]@{ Key = "citta";              Norm = "citta" }
+    [pscustomobject]@{ Key = "barra_shopping";     Norm = "barra shopping" }
+    [pscustomobject]@{ Key = "metropolitano";      Norm = "metropolitano" }
+    [pscustomobject]@{ Key = "gavea";              Norm = "gavea" }
+    [pscustomobject]@{ Key = "ipanema";            Norm = "ipanema" }
+    [pscustomobject]@{ Key = "rio_sul";            Norm = "rio sul" }
+    [pscustomobject]@{ Key = "tijuca";             Norm = "tijuca" }
+    [pscustomobject]@{ Key = "escritorio_central"; Norm = "escritorio central" }
+    [pscustomobject]@{ Key = "niteroi_plaza";      Norm = "niteroi plaza" }
+)
+
+# trim + NFD sem marcas combinantes (U+0300..U+036F) + minusculas
+function ConvertTo-NormName([string]$s) {
+    if ($null -eq $s) { return "" }
+    $d = $s.Trim().Normalize([Text.NormalizationForm]::FormD)
+    return ($d -replace '[\u0300-\u036f]', '').ToLowerInvariant()
 }
-$t = $targets[0]
-Write-Host "Alvo: $($t.hostname) ($($t.location)) [$($t.id)] status=$($t.status)" -ForegroundColor Cyan
-if ($t.status -ne "online") { throw "maquina nao esta online" }
+
+function Get-StoreForLocation([string]$loc) {
+    $n = ConvertTo-NormName $loc
+    if (-not $n) { return $null }
+    return ($Stores | Where-Object { $_.Norm -eq $n } | Select-Object -First 1)
+}
+
+function Write-Section([string]$t) { Write-Host ""; Write-Host "== $t ==" -ForegroundColor Cyan }
+
+# ---------------------------------------------------------------------------
+# 0. Parametros
+if ($PSCmdlet.ParameterSetName -ne "Hostname" -and -not $PSBoundParameters.ContainsKey("Action")) {
+    throw "com -Location/-All informe -Action explicitamente (Inventory, Install, Status, Uninstall, SetCentralUrl)"
+}
+if ($MachinesJsonPath -and -not $DryRun) { throw "-MachinesJsonPath so vale com -DryRun (ids falsos nunca vao pra API)" }
+if ($Action -eq "SetCentralUrl" -and -not $CentralUrl) { throw "-CentralUrl obrigatorio com -Action SetCentralUrl" }
+$locationStore = $null
+if ($PSCmdlet.ParameterSetName -eq "Location") {
+    $n = ConvertTo-NormName $Location
+    $locationStore = $Stores | Where-Object { $_.Norm -eq $n -or $_.Key -eq $n -or $_.Key -eq ($n -replace ' ', '_') } | Select-Object -First 1
+    if (-not $locationStore) { throw "-Location '$Location' nao e uma loja. Lojas: $(($Stores | ForEach-Object { $_.Key }) -join ', ')" }
+}
+
+# 1. Maquinas (UTF-8 explicito: a localidade tem acento)
+if ($MachinesJsonPath) {
+    $raw = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $MachinesJsonPath).Path, [Text.Encoding]::UTF8)
+    Write-Host "maquinas lidas de $MachinesJsonPath (fixture, sem rede)" -ForegroundColor Yellow
+} else {
+    $wr = Invoke-WebRequest -Uri "$ServidorURL/api/machines" -UseBasicParsing -TimeoutSec 15
+    $ms = New-Object IO.MemoryStream
+    $wr.RawContentStream.Position = 0
+    $wr.RawContentStream.CopyTo($ms)
+    $raw = [Text.Encoding]::UTF8.GetString($ms.ToArray())
+}
+$parsed = ConvertFrom-Json -InputObject $raw
+if ($parsed -and $parsed.PSObject.Properties["machines"]) { $parsed = $parsed.machines }
+$fleet = @($parsed | ForEach-Object {
+    $st = Get-StoreForLocation ([string]$_.location)
+    [pscustomobject]@{
+        Id = [string]$_.id; Hostname = [string]$_.hostname; Location = [string]$_.location
+        StoreKey = $(if ($st) { $st.Key } else { $null }); Status = [string]$_.status
+    }
+})
+
+# 2. Selecao
+switch ($PSCmdlet.ParameterSetName) {
+    "Hostname" { $matched = @($fleet | Where-Object { $_.Hostname -match $Hostname }) }
+    "Location" { $matched = @($fleet | Where-Object { $_.StoreKey -eq $locationStore.Key }) }
+    "All"      { $matched = $fleet }
+}
+$excluded = @(); $eligible = @()
+foreach ($m in $matched) {
+    $g = [guid]::Empty
+    if (-not $m.StoreKey) { $excluded += [pscustomobject]@{ M = $m; Why = "localidade '$($m.Location)' nao e loja" } }
+    elseif (-not [guid]::TryParse($m.Id, [ref]$g)) { $excluded += [pscustomobject]@{ M = $m; Why = "id '$($m.Id)' nao e UUID" } }
+    elseif (-not $m.Hostname) { $excluded += [pscustomobject]@{ M = $m; Why = "sem hostname" } }
+    else { $eligible += $m }
+}
+if ($excluded.Count -gt 0) {
+    Write-Section "Excluidas ($($excluded.Count))"
+    $excluded | ForEach-Object { Write-Host ("  - {0} ({1}) [{2}]: {3}" -f $_.M.Hostname, $_.M.Location, $_.M.Id, $_.Why) -ForegroundColor DarkYellow }
+}
+if ($PSCmdlet.ParameterSetName -eq "Hostname" -and $eligible.Count -ne 1) {
+    $eligible | ForEach-Object { Write-Host "  - $($_.Hostname) ($($_.Location)) $($_.Status)" }
+    throw "-Hostname '$Hostname' bateu em $($eligible.Count) maquinas de loja; precisa ser exatamente 1"
+}
+$sortKeys = @(
+    @{ Expression = { if ($BohFirst -and $_.Hostname -match "BOH") { 0 } else { 1 } } },
+    @{ Expression = { $_.StoreKey } },
+    @{ Expression = { $_.Hostname } }
+)
+$online = @($eligible | Where-Object { $_.Status -eq "online" } | Sort-Object $sortKeys)
+$pending = New-Object System.Collections.ArrayList
+foreach ($m in @($eligible | Where-Object { $_.Status -ne "online" } | Sort-Object $sortKeys)) {
+    [void]$pending.Add([pscustomobject]@{ M = $m; Why = "status=$($m.Status)" })
+}
+$targets = @($online | Select-Object -First $Max)
+$overflow = @($online | Select-Object -Skip $Max)
+
+Write-Section "Alvos: $($targets.Count) (acao $Action)"
+$targets | ForEach-Object { Write-Host ("  {0,-22} {1,-20} loja={2,-18} {3}" -f $_.Hostname, $_.Location, $_.StoreKey, $_.Id) }
+if ($overflow.Count -gt 0) {
+    Write-Host "fora do lote por -Max $Max ($($overflow.Count)): $(($overflow | ForEach-Object { $_.Hostname }) -join ', ')" -ForegroundColor Yellow
+}
+
+function Show-Pending {
+    if ($pending.Count -eq 0) { return }
+    Write-Section "Pendentes ($($pending.Count)) -- rodar de novo quando estiverem online/respondendo"
+    $pending | ForEach-Object { Write-Host ("  - {0} ({1}) loja={2}: {3}" -f $_.M.Hostname, $_.M.Location, $_.M.StoreKey, $_.Why) -ForegroundColor Yellow }
+}
+
+# ---------------------------------------------------------------------------
+# 3. Modo seco: so descreve
+$pkgIpBan = Join-Path $PackageDir "ipban-svc.zip"
+$pkgComp = Join-Path $PackageDir "companionagent-svc.zip"
+$installer = Join-Path $PSScriptRoot "install-services.ps1"
+
+if ($DryRun) {
+    Write-Section "DRY RUN -- nada abaixo foi executado"
+    $needFiles = switch ($Action) { "Install" { @($installer, $pkgIpBan, $pkgComp) } "Uninstall" { @($installer) } default { @() } }
+    foreach ($f in $needFiles) {
+        if (Test-Path -LiteralPath $f) { Write-Host ("  arquivo local OK: {0} sha256={1}" -f $f, (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash) }
+        else { Write-Host "  FALTARIA arquivo local: $f (rode deploy\build-packages.ps1)" -ForegroundColor Red }
+    }
+    switch ($Action) {
+        "Inventory" {
+            Write-Host "  por alvo (ate $Throttle em paralelo): run_powershell so leitura -> firewall, disco C:, RAM, Windows, IPBan, RDPGuard, porta 3389"
+            Write-Host "  grava deploy\inventory-<data>.csv e lista quem NAO esta apto (firewall desligado, disco < 1 GB)"
+        }
+        "Status" {
+            if ($PSCmdlet.ParameterSetName -eq "Hostname") { Write-Host "  run_powershell: saida detalhada (log do instalador, processos, servicos, lista negra, regras)" }
+            else { Write-Host "  por alvo (ate $Throttle em paralelo): run_powershell -> 1 linha (RESULT, servicos, IPs na Blacklist, regras GlobalBlacklist)" }
+        }
+        "SetCentralUrl" { Write-Host "  por alvo: run_powershell -> CentralServerBaseUrl=$CentralUrl no appsettings do Companion + restart do servico" }
+        "Uninstall" {
+            Write-Host "  1x: sobe install-services.ps1 pro Blob $StorageAccount/$Container (SAS leitura 2h)"
+            Write-Host "  por alvo: run_powershell -> pasta C:\Windows\Temp\ipban-install-<guid> (SYSTEM+Administradores), baixa o instalador, confere SHA256, tarefa SYSTEM '$TaskName' com -Action Uninstall"
+        }
+        "Install" {
+            Write-Host "  1x: le a chave do tenant do Key Vault $KeyVault/$KeyVaultSecret (so se algum alvo precisar de cadastro; nunca impressa)"
+            Write-Host "  1x: sobe install-services.ps1, ipban-svc.zip e companionagent-svc.zip pro Blob $StorageAccount/$Container (SAS leitura 2h)"
+            Write-Host "  sondagem (ate $Throttle em paralelo): Companion ja tem token? tarefa anterior rodando?"
+            foreach ($t in $targets) {
+                Write-Host ("  [{0}] loja={1}:" -f $t.Hostname, $t.StoreKey) -ForegroundColor White
+                $enrollWhy = if ($Reenroll) { "sempre (-Reenroll, gira o token)" } else { "so se a sondagem disser que nao ha token" }
+                Write-Host ("     a) cadastro: POST {0}/api/sites/{1}/machines {{externalId={2}, hostname={3}}} -- {4}" -f $CentralBaseUrl, $t.StoreKey, $t.Id, $t.Hostname, $enrollWhy)
+                Write-Host  "     b) token -> blob ipban-enroll-<guid>.json (SAS leitura 2h), nunca no comando"
+                Write-Host  "     c) run_powershell: pasta C:\Windows\Temp\ipban-install-<guid> (SYSTEM+Administradores, dono Administradores), baixa instalador + URLs dos zips + cadastro, confere SHA256, tarefa SYSTEM '$TaskName'"
+                Write-Host  "     d) apaga o blob do cadastro assim que a maquina confirma o download (ou no fim)"
+            }
+        }
+    }
+    Show-Pending
+    return
+}
+
+# ---------------------------------------------------------------------------
+# 4. Execucao real
+if ($targets.Count -eq 0) { Write-Host "nenhum alvo online" -ForegroundColor Yellow; Show-Pending; return }
 
 # Arquivo tem cabecalho ("adminSecret" + linha de "----") antes do valor: mesma
 # leitura dos scripts do Delirio Manager (deploy/push-agent-to-machines.ps1).
 $adminSecret = (Get-Content $AdminSecretPath | Where-Object { $_ -and $_ -notmatch '^-+$' -and $_ -ne 'adminSecret' } | Select-Object -First 1).Trim()
 
-function Invoke-Remote([string]$script) {
-    # Base64 evita problema de aspas/$ no JSON -> agent -> powershell -Command
-    $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($script))
+# Roda $script em cada maquina (ate $throttle simultaneas). Devolve id ->
+# { Output; Error; NoResponse }. Base64 evita problema de aspas/$ no JSON -> agent
+# -> powershell -Command. O canal mata o PowerShell remoto em 30s.
+function Invoke-RemoteMany($list, [string]$remoteScript, [int]$throttle) {
+    $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($remoteScript))
     $cmd = '$b="{0}";$s=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b));Invoke-Expression $s' -f $b64
-    $body = @{ script = $cmd } | ConvertTo-Json
-    $job = Start-Job -ScriptBlock {
-        param($uri, $secret, $body)
-        Invoke-RestMethod -Uri $uri -Method Post -Headers @{ "X-Admin-Secret" = $secret } `
-            -ContentType "application/json" -Body $body -TimeoutSec 60
-    } -ArgumentList "$ServidorURL/api/machines/$($t.id)/run", $adminSecret, $body
-    if (Wait-Job $job -Timeout 45) {
-        $resp = Receive-Job $job
-        Write-Host $resp.output
-    } else {
-        Stop-Job $job
-        Write-Host "sem resposta em 45s (nao e necessariamente falha) -- rode -Action Status em 1-2 min" -ForegroundColor Yellow
+    $body = @{ script = $cmd } | ConvertTo-Json -Compress
+    $results = @{}
+    $queue = New-Object System.Collections.Queue
+    foreach ($x in @($list)) { $queue.Enqueue($x) }
+    $running = @()
+    while ($queue.Count -gt 0 -or $running.Count -gt 0) {
+        while ($queue.Count -gt 0 -and $running.Count -lt $throttle) {
+            $m = $queue.Dequeue()
+            $job = Start-Job -ScriptBlock {
+                param($uri, $secret, $body)
+                try {
+                    Invoke-RestMethod -Uri $uri -Method Post -Headers @{ "X-Admin-Secret" = $secret } `
+                        -ContentType "application/json" -Body $body -TimeoutSec 60
+                } catch {
+                    $code = $null
+                    if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode }
+                    [pscustomobject]@{ success = $false; output = $null; httpError = $code; detail = "$($_.ErrorDetails.Message)"; message = $_.Exception.Message }
+                }
+            } -ArgumentList "$ServidorURL/api/machines/$($m.Id)/run", $adminSecret, $body
+            $running += [pscustomobject]@{ Job = $job; M = $m; Start = Get-Date }
+        }
+        $still = @()
+        foreach ($r in $running) {
+            if ($r.Job.State -notin @("Running", "NotStarted")) {
+                $resp = $null
+                try { $resp = Receive-Job $r.Job -ErrorAction Stop | Select-Object -Last 1 } catch { $resp = [pscustomobject]@{ success = $false; message = $_.Exception.Message } }
+                Remove-Job $r.Job -Force
+                $res = [pscustomobject]@{ Output = $null; Error = $null; NoResponse = $false }
+                if ($resp -and $resp.PSObject.Properties["httpError"]) {
+                    if ($resp.httpError -eq 504) { $res.NoResponse = $true; $res.Error = "servidor nao recebeu resposta da maquina em 35s" }
+                    else {
+                        $res.Error = "HTTP $($resp.httpError) $($resp.message)"
+                        try { $det = $resp.detail | ConvertFrom-Json; if ($det.output) { $res.Output = [string]$det.output } } catch { }
+                    }
+                } elseif ($resp) { $res.Output = [string]$resp.output }
+                else { $res.Error = "resposta vazia" }
+                $results[$r.M.Id] = $res
+            } elseif (((Get-Date) - $r.Start).TotalSeconds -gt 45) {
+                Stop-Job $r.Job; Remove-Job $r.Job -Force
+                $results[$r.M.Id] = [pscustomobject]@{ Output = $null; Error = "sem resposta em 45s (nao e necessariamente falha)"; NoResponse = $true }
+            } else { $still += $r }
+        }
+        $running = $still
+        if ($running.Count -gt 0) { Start-Sleep -Milliseconds 300 }
     }
-    Remove-Job $job -Force
+    return $results
 }
 
+# Linha "<TAG> {json}" da saida remota -> objeto (ou $null)
+function Get-TaggedJson([string]$output, [string]$tag) {
+    if (-not $output) { return $null }
+    $line = @($output -split "`r?`n" | Where-Object { $_.StartsWith("$tag ") }) | Select-Object -Last 1
+    if (-not $line) { return $null }
+    try { return ($line.Substring($tag.Length + 1) | ConvertFrom-Json) } catch { return $null }
+}
+
+function Write-DecisionLog([string]$what) {
+    $hosts = ($targets | ForEach-Object { $_.Hostname }) -join ","
+    if ($hosts.Length -gt 300) { $hosts = $hosts.Substring(0, 300) + "..." }
+    $logLine = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm')] MEDIUM | dispatch-install-services.ps1 -Action $Action ($($targets.Count) maquinas: $hosts) | razao: $what"
+    Add-Content -Path (Join-Path $PSScriptRoot "..\.claude\decision.log") -Value $logLine
+}
+
+# --- SetCentralUrl ---------------------------------------------------------
 if ($Action -eq "SetCentralUrl") {
-    if (-not $CentralUrl) { throw "-CentralUrl obrigatorio com -Action SetCentralUrl" }
-    Invoke-Remote (@'
+    $remote = (@'
 try {
     $svc = Get-CimInstance Win32_Service -Filter "Name='IPBanCompanion'"
     if (-not $svc) { throw "servico IPBanCompanion nao existe" }
@@ -93,11 +348,18 @@ try {
     "OK central: $old -> __URL__ | IPBanCompanion {0} PID {1}" -f $s.State, $s.ProcessId
 } catch { "ERRO: $($_.Exception.Message)" }
 '@).Replace("__URL__", $CentralUrl)
+    foreach ($t in $targets) {
+        $r = (Invoke-RemoteMany @($t) $remote 1)[$t.Id]
+        Write-Host "[$($t.Hostname)] $($r.Output) $($r.Error)"
+        if ($r.NoResponse) { [void]$pending.Add([pscustomobject]@{ M = $t; Why = $r.Error }) }
+    }
+    Write-DecisionLog "troca CentralServerBaseUrl do Companion para $CentralUrl"
+    Show-Pending
     return
 }
 
-if ($Action -eq "Status") {
-    Invoke-Remote @'
+# --- Status -----------------------------------------------------------------
+$StatusDetailScript = @'
 $log = "C:\IPBan\install-services.log"
 if (Test-Path $log) { Get-Content $log -Tail 25 } else { "install-services.log ainda nao existe" }
 "--- processos ---"
@@ -173,74 +435,374 @@ Get-WinEvent -FilterHashtable @{ LogName = "Application"; StartTime = (Get-Date)
     Where-Object { $_.ProviderName -match "Companion" -and $_.Level -le 3 } | Select-Object -First 3 |
     ForEach-Object { "[{0}] {1}" -f $_.TimeCreated, (($_.Message -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch '^(Category|EventId):' } | Select-Object -First 8) -join " / ") }
 '@
+
+$StatusLineScript = @'
+$ErrorActionPreference = "SilentlyContinue"
+$r = [ordered]@{ result = "(sem log)"; ipban = "ausente"; companion = "ausente"; blacklist = $null; rules = 0; ruleIps = 0; task = $null }
+$log = "C:\IPBan\install-services.log"
+if (Test-Path $log) {
+    $m = Select-String -LiteralPath $log -Pattern "RESULT: " | Select-Object -Last 1
+    if ($m) { $l = $m.Line; $r.result = $l.Substring(0, [Math]::Min(200, $l.Length)) }
+}
+$s = Get-Service IPBan; if ($s) { $r.ipban = "$($s.Status)/$($s.StartType)" }
+$s = Get-Service IPBanCompanion; if ($s) { $r.companion = "$($s.Status)/$($s.StartType)" }
+$ipdir = "C:\IPBan"
+$svc = Get-CimInstance Win32_Service -Filter "Name='IPBanCompanion'"
+if ($svc) {
+    $cj = Get-Content (Join-Path (Split-Path ($svc.PathName -replace '"', '')) "appsettings.json") -Raw | ConvertFrom-Json
+    if ($cj.CompanionAgent.IpBanDirectory) { $ipdir = $cj.CompanionAgent.IpBanDirectory }
+}
+$ov = Join-Path $ipdir "ipban.override.config"
+if (Test-Path $ov) {
+    $ovx = [xml](Get-Content $ov -Raw)
+    $bl = ($ovx.configuration.appSettings.add | Where-Object { $_.key -eq "Blacklist" }).value
+    $r.blacklist = @("$bl" -split "," | Where-Object { $_ }).Count
+}
+$rules = @(Get-NetFirewallRule -DisplayName "IPBan_GlobalBlacklist*")
+$r.rules = $rules.Count
+foreach ($x in $rules) { $r.ruleIps += @(($x | Get-NetFirewallAddressFilter).RemoteAddress).Count }
+$tk = Get-ScheduledTask -TaskName "IPBanSaaS-InstallServices"
+if ($tk) { $r.task = "{0}/{1}" -f $tk.State, (Get-ScheduledTaskInfo $tk).LastTaskResult }
+"STS " + ($r | ConvertTo-Json -Compress)
+'@
+
+if ($Action -eq "Status") {
+    if ($PSCmdlet.ParameterSetName -eq "Hostname") {
+        $t = $targets[0]
+        $r = (Invoke-RemoteMany @($t) $StatusDetailScript 1)[$t.Id]
+        if ($r.Output) { Write-Host $r.Output }
+        if ($r.Error) { Write-Host $r.Error -ForegroundColor Yellow }
+        if ($r.NoResponse) { [void]$pending.Add([pscustomobject]@{ M = $t; Why = $r.Error }) }
+        Show-Pending
+        return
+    }
+    $res = Invoke-RemoteMany $targets $StatusLineScript $Throttle
+    $rows = foreach ($t in $targets) {
+        $r = $res[$t.Id]
+        $j = Get-TaggedJson $r.Output "STS"
+        if (-not $j) {
+            [void]$pending.Add([pscustomobject]@{ M = $t; Why = $(if ($r.Error) { $r.Error } else { "saida sem linha STS" }) })
+            continue
+        }
+        [pscustomobject]@{
+            Hostname = $t.Hostname; Loja = $t.StoreKey; IPBan = $j.ipban; Companion = $j.companion
+            Blacklist = $j.blacklist; Regras = "$($j.rules) ($($j.ruleIps) IPs)"; Tarefa = $j.task; Result = $j.result
+        }
+    }
+    $rows | Format-Table -AutoSize -Wrap | Out-String -Width 250 | Write-Host
+    Show-Pending
     return
 }
 
-# 2. Pacote do CompanionAgent
-$exe = Join-Path $CompanionPublishDir "CompanionAgent.exe"
-if (-not (Test-Path $exe)) {
-    throw "publish nao encontrado em $CompanionPublishDir -- rode: dotnet publish CompanionAgent -c Release -r win-x64 --self-contained true -o publish\companionagent-svc"
+# --- Inventory --------------------------------------------------------------
+if ($Action -eq "Inventory") {
+    $inv = @'
+$ErrorActionPreference = "SilentlyContinue"
+$r = [ordered]@{}
+$fw = $null
+try { $fw = @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop) } catch { $fw = @(Get-NetFirewallProfile) }
+foreach ($p in $fw) { $r["fw" + $p.Name] = ("$($p.Enabled)" -eq "True") }
+$c = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
+if ($c) { $r.freeGB = [math]::Round($c.FreeSpace / 1GB, 2) }
+$cs = Get-CimInstance Win32_ComputerSystem
+if ($cs) { $r.ramGB = [math]::Round($cs.TotalPhysicalMemory / 1GB, 1) }
+$os = Get-CimInstance Win32_OperatingSystem
+if ($os) { $r.windows = "$($os.Caption) $($os.Version)" }
+$ib = @()
+$s = Get-Service IPBan; if ($s) { $ib += "servico:$($s.Status)" }
+if (Get-Process -Name "DigitalRuby.IPBan") { $ib += "processo" }
+if (Test-Path "C:\IPBan\DigitalRuby.IPBan.exe") { $ib += "C:\IPBan" }
+$r.ipban = if ($ib) { $ib -join "+" } else { "nao" }
+$cp = @()
+$s = Get-Service IPBanCompanion; if ($s) { $cp += "servico:$($s.Status)" }
+if (Get-Process -Name "CompanionAgent") { $cp += "processo" }
+$r.companion = if ($cp) { $cp -join "+" } else { "nao" }
+$rg = @()
+$s = @(Get-Service -Name "*rdpguard*"); if ($s.Count) { $rg += "servico:$($s[0].Status)" }
+if (Get-Process -Name "*rdpguard*") { $rg += "processo" }
+foreach ($d in @("$env:ProgramFiles\RdpGuard", "${env:ProgramFiles(x86)}\RdpGuard")) { if (Test-Path $d) { $rg += $d } }
+$r.rdpguard = if ($rg) { $rg -join "+" } else { "nao" }
+$r.rdp3389 = (@(Get-NetTCPConnection -State Listen -LocalPort 3389).Count -gt 0)
+"INV " + ($r | ConvertTo-Json -Compress)
+'@
+    $res = Invoke-RemoteMany $targets $inv $Throttle
+    $rows = New-Object System.Collections.ArrayList
+    foreach ($t in $targets) {
+        $r = $res[$t.Id]
+        $j = Get-TaggedJson $r.Output "INV"
+        $why = @()
+        if (-not $j) {
+            $why += $(if ($r.Error) { $r.Error } else { "saida sem linha INV" })
+            [void]$pending.Add([pscustomobject]@{ M = $t; Why = $why[0] })
+        } else {
+            $off = @(foreach ($p in "Domain", "Private", "Public") { if ($j."fw$p" -ne $true) { $p } })
+            if ($off.Count -gt 0) { $why += "firewall desligado: $($off -join ',')" }
+            if ($null -eq $j.freeGB -or [double]$j.freeGB -lt 1) { $why += "disco C: < 1 GB" }
+        }
+        [void]$rows.Add([pscustomobject]@{
+            Hostname = $t.Hostname; Location = $t.Location; StoreKey = $t.StoreKey; Id = $t.Id; Status = $t.Status
+            Respondeu = [bool]$j
+            FwDomain = $j.fwDomain; FwPrivate = $j.fwPrivate; FwPublic = $j.fwPublic
+            FreeGB_C = $j.freeGB; RamGB = $j.ramGB; Windows = $j.windows
+            IPBan = $j.ipban; Companion = $j.companion; RDPGuard = $j.rdpguard; Rdp3389 = $j.rdp3389
+            Apto = $(if ($j -and $why.Count -eq 0) { "sim" } elseif ($j) { "NAO" } else { "sem dados" })
+            Motivo = ($why -join "; ")
+        })
+    }
+    foreach ($p in $pending) {
+        if ($rows | Where-Object { $_.Id -eq $p.M.Id }) { continue }
+        [void]$rows.Add([pscustomobject]@{
+            Hostname = $p.M.Hostname; Location = $p.M.Location; StoreKey = $p.M.StoreKey; Id = $p.M.Id; Status = $p.M.Status
+            Respondeu = $false; FwDomain = $null; FwPrivate = $null; FwPublic = $null; FreeGB_C = $null; RamGB = $null; Windows = $null
+            IPBan = $null; Companion = $null; RDPGuard = $null; Rdp3389 = $null; Apto = "pendente"; Motivo = $p.Why
+        })
+    }
+    $csv = Join-Path $PSScriptRoot ("inventory-{0}.csv" -f (Get-Date -Format "yyyyMMdd-HHmmss"))
+    $rows | Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding UTF8
+    Write-Section "Inventario: $csv"
+    $rows | Where-Object { $_.Respondeu } | Format-Table Hostname, StoreKey, FwDomain, FwPrivate, FwPublic, FreeGB_C, RamGB, IPBan, RDPGuard, Rdp3389, Apto -AutoSize | Out-String -Width 250 | Write-Host
+    $bad = @($rows | Where-Object { $_.Apto -eq "NAO" })
+    Write-Section "NAO aptos ($($bad.Count))"
+    $bad | ForEach-Object { Write-Host ("  - {0} ({1}): {2}" -f $_.Hostname, $_.StoreKey, $_.Motivo) -ForegroundColor Red }
+    $rg = @($rows | Where-Object { $_.RDPGuard -and $_.RDPGuard -ne "nao" })
+    if ($rg.Count -gt 0) { Write-Host "com RDPGuard (avaliar conflito antes de instalar): $(($rg | ForEach-Object { $_.Hostname }) -join ', ')" -ForegroundColor Yellow }
+    Show-Pending
+    return
 }
-$stamp = Get-Date -Format "yyyyMMdd-HHmmss"
-$zip = Join-Path $env:TEMP "companion-svc-$stamp.zip"
-$files = Get-ChildItem -Path $CompanionPublishDir -File | Where-Object { $_.Name -ne "appsettings.json" }
-Compress-Archive -Path $files.FullName -DestinationPath $zip -Force
-$zipSha = (Get-FileHash -Path $zip -Algorithm SHA256).Hash
-Write-Host "zip: $zip ($([math]::Round((Get-Item $zip).Length/1MB,1)) MB)"
 
-# 3. Upload pro Blob + SAS 2h (mesmo padrao do push-agent-to-machines.ps1)
-$accountKey = az storage account keys list --account-name $StorageAccount --query "[0].value" -o tsv
-if (-not $accountKey) { throw "az CLI sem acesso ao storage (rode 'az login' e tente de novo)" }
-$expiry = (Get-Date).ToUniversalTime().AddHours(2).ToString("yyyy-MM-ddTHH:mmZ")
-function Send-Blob([string]$file, [string]$name) {
-    az storage blob upload --account-name $StorageAccount --account-key $accountKey `
-        --container-name $Container --name $name --file $file --overwrite true | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "upload de $name falhou" }
-    $sas = az storage blob generate-sas --account-name $StorageAccount --account-key $accountKey `
-        --container-name $Container --name $name --permissions r --expiry $expiry --https-only -o tsv
-    if ($LASTEXITCODE -ne 0 -or -not $sas) { throw "generate-sas de $name falhou" }
-    return "https://$StorageAccount.blob.core.windows.net/$Container/$name" + "?" + $sas
+# --- Install / Uninstall ----------------------------------------------------
+foreach ($f in @($installer) + $(if ($Action -eq "Install") { @($pkgIpBan, $pkgComp) } else { @() })) {
+    if (-not (Test-Path -LiteralPath $f)) { throw "arquivo nao encontrado: $f (rode deploy\build-packages.ps1)" }
 }
-$scriptSha = (Get-FileHash -Path (Join-Path $PSScriptRoot "install-services.ps1") -Algorithm SHA256).Hash
-$scriptUrl = Send-Blob (Join-Path $PSScriptRoot "install-services.ps1") "ipban-install-services-$stamp.ps1"
-$zipUrl = Send-Blob $zip "ipban-companion-svc-$stamp.zip"
-Write-Host "upload OK (SAS expira em 2h)" -ForegroundColor Green
 
-# 4. Remoto: baixa o script e agenda como SYSTEM, retorna na hora
-$remote = @'
+$ProbeScript = @'
+$ErrorActionPreference = "SilentlyContinue"
+$r = [ordered]@{ companion = $null; token = $false; taskRunning = $false }
+$exe = (Get-CimInstance Win32_Process -Filter "Name='CompanionAgent.exe'" | Where-Object { $_.ExecutablePath } | Select-Object -First 1).ExecutablePath
+if (-not $exe) { $svc = Get-CimInstance Win32_Service -Filter "Name='IPBanCompanion'"; if ($svc) { $exe = $svc.PathName -replace '^"([^"]+)".*$', '$1' } }
+# Mesma ordem do instalador: -CompanionDir (so ele) ou os dois caminhos padrao
+$cands = if ('__COMPANION_DIR__') { @('__COMPANION_DIR__') } else { @("C:\IPBan\CompanionAgent", "C:\CompanionAgent") }
+if (-not $exe) { foreach ($d in $cands) { if (Test-Path (Join-Path $d "CompanionAgent.exe")) { $exe = Join-Path $d "CompanionAgent.exe"; break } } }
+if ($exe) {
+    $r.companion = $exe
+    $cfg = Join-Path (Split-Path $exe) "appsettings.json"
+    if (Test-Path $cfg) { $t = (Get-Content $cfg -Raw | ConvertFrom-Json).CompanionAgent.ApiToken; if ("$t".Trim()) { $r.token = $true } }
+    if (-not $r.token -and [Environment]::GetEnvironmentVariable("COMPANIONAGENT_APITOKEN", "Machine")) { $r.token = $true }
+}
+$tk = Get-ScheduledTask -TaskName "IPBanSaaS-InstallServices"
+if ($tk -and $tk.State -eq "Running") { $r.taskRunning = $true }
+"PRB " + ($r | ConvertTo-Json -Compress)
+'@.Replace("__COMPANION_DIR__", "$CompanionDir")
+
+# Remoto: pasta de trabalho nova e fechada, baixa o instalador e as entradas,
+# confere SHA256 e agenda como SYSTEM. Retorna na hora.
+$RemoteTemplate = @'
 $ErrorActionPreference = "Stop"
+$d = $null; $started = $false
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     $ProgressPreference = "SilentlyContinue"
     $name = "IPBanSaaS-InstallServices"
     $tk = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
     if ($tk -and $tk.State -eq "Running") { throw "instalacao anterior ainda rodando -- use -Action Status" }
-    New-Item -ItemType Directory -Path "C:\IPBan" -Force | Out-Null
-    # ACL ANTES de gravar o que a tarefa SYSTEM vai executar/ler (raiz de C:\
-    # herda escrita pra Authenticated Users). SIDs: SYSTEM, Administradores, Usuarios.
-    $acl = & icacls.exe "C:\IPBan" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" 2>&1
-    if ($LASTEXITCODE -ne 0) { throw "icacls C:\IPBan falhou: $acl" }
-    $ps1 = "C:\IPBan\install-services.ps1"
-    $urlFile = "C:\IPBan\companion-zip-url.txt"
-    Set-Content -Path $urlFile -Value @("__ZIP_URL__", "__ZIP_SHA__") -Encoding ASCII
-    Invoke-WebRequest -Uri "__SCRIPT_URL__" -OutFile $ps1 -UseBasicParsing -TimeoutSec 20
-    if ((Get-FileHash -Path $ps1 -Algorithm SHA256).Hash -ne "__SCRIPT_SHA__") { Remove-Item $ps1 -Force; throw "SHA256 do install-services.ps1 nao confere" }
+    $sidSys = "S-1-5-18"; $sidAdm = "S-1-5-32-544"
+    $tmpRoot = Join-Path $env:SystemRoot "Temp"
+    # Pastas de execucoes anteriores: so as nossas (dono Administradores, sem link).
+    Get-ChildItem -LiteralPath $tmpRoot -Directory -Filter "ipban-install-*" -Force -ErrorAction SilentlyContinue | ForEach-Object {
+        try {
+            if ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) { return }
+            if ((Get-Acl -LiteralPath $_.FullName).GetOwner([Security.Principal.SecurityIdentifier]).Value -eq $sidAdm) {
+                Remove-Item -LiteralPath $_.FullName -Recurse -Force
+            }
+        } catch { }
+    }
+    # Pasta nova, nome imprevisivel; ACL fechada ANTES de gravar qualquer arquivo.
+    $d = Join-Path $tmpRoot ("ipban-install-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $d | Out-Null
+    $o = & icacls.exe $d /inheritance:r /grant:r "*${sidSys}:(OI)(CI)F" "*${sidAdm}:(OI)(CI)F" 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "icacls (ACL) da pasta de trabalho falhou: $o" }
+    $o = & icacls.exe $d /setowner "*$sidAdm" 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "icacls (dono) da pasta de trabalho falhou: $o" }
+    if ((Get-Item -LiteralPath $d -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "pasta de trabalho e um link" }
+    if (@(Get-ChildItem -LiteralPath $d -Force).Count -gt 0) { throw "pasta de trabalho nao esta vazia" }
+    $acl = Get-Acl -LiteralPath $d
+    if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $sidAdm) { throw "dono da pasta de trabalho nao e Administradores" }
+    foreach ($a in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if ($a.IdentityReference.Value -ne $sidSys -and $a.IdentityReference.Value -ne $sidAdm) { throw "ACL inesperada na pasta de trabalho: $($a.IdentityReference.Value)" }
+    }
+    $ps1 = Join-Path $d "install-services.ps1"
+    Invoke-WebRequest -Uri '__SCRIPT_URL__' -OutFile $ps1 -UseBasicParsing -TimeoutSec 30
+    $arg = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Action __ACTION__' -f $ps1
+    $u = '__IPBAN_URL__'
+    if ($u) { $f = Join-Path $d "ipban-zip-url.txt"; Set-Content -LiteralPath $f -Value @($u, '__IPBAN_SHA__') -Encoding ASCII; $arg += ' -IpBanZipUrlFile "{0}"' -f $f }
+    $u = '__COMP_URL__'
+    if ($u) { $f = Join-Path $d "companion-zip-url.txt"; Set-Content -LiteralPath $f -Value @($u, '__COMP_SHA__') -Encoding ASCII; $arg += ' -CompanionZipUrlFile "{0}"' -f $f }
+    $u = '__ENROLL_URL__'
+    if ($u) {
+        $f = Join-Path $d "enroll.json"
+        Invoke-WebRequest -Uri $u -OutFile $f -UseBasicParsing -TimeoutSec 30
+        if ((Get-Item -LiteralPath $f).Length -lt 20) { throw "cadastro baixado vazio" }
+        "ENROLL_DOWNLOADED"
+        $arg += ' -EnrollFile "{0}"' -f $f
+    }
+    $cd = '__COMPANION_DIR__'
+    if ($cd) { $arg += ' -CompanionDir "{0}"' -f $cd }
+    if ((Get-FileHash -LiteralPath $ps1 -Algorithm SHA256).Hash -ne '__SCRIPT_SHA__') { throw "SHA256 do install-services.ps1 nao confere" }
     Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
-    $arg = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -CompanionZipUrlFile "{1}"' -f $ps1, $urlFile
-    $compDir = "__COMPANION_DIR__"
-    if ($compDir) { $arg += ' -CompanionDir "{0}"' -f $compDir }
-    $act = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $arg
+    $act = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $arg -WorkingDirectory $d
     $set = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 15) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
     Register-ScheduledTask -TaskName $name -Action $act -Settings $set -User "SYSTEM" -RunLevel Highest -Force | Out-Null
     Start-ScheduledTask -TaskName $name
-    "OK tarefa $name disparada como SYSTEM -- acompanhar com -Action Status"
+    $started = $true
+    "OK tarefa $name (__ACTION__) disparada como SYSTEM -- acompanhar com -Action Status"
 } catch {
+    # Nada agendado: a pasta (com o cadastro, se baixado) sai daqui
+    if (-not $started -and $d -and (Test-Path -LiteralPath $d)) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue }
     "ERRO: $($_.Exception.Message)"
 }
-'@.Replace("__SCRIPT_URL__", $scriptUrl).Replace("__ZIP_URL__", $zipUrl).Replace("__ZIP_SHA__", $zipSha).Replace("__SCRIPT_SHA__", $scriptSha).Replace("__COMPANION_DIR__", "$CompanionDir")
+'@
 
-Invoke-Remote $remote
+$stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+$runId = [guid]::NewGuid().ToString("N").Substring(0, 8)
+$accountKey = $null
+$tenantKey = $null
+$enrollBlobs = New-Object System.Collections.ArrayList
+$rows = New-Object System.Collections.ArrayList
 
-$logLine = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm')] MEDIUM | dispatch-install-services.ps1 -Hostname $($t.hostname) | razao: registra IPBan+IPBanCompanion como servico via tarefa SYSTEM (blob+run_powershell)"
-Add-Content -Path (Join-Path $PSScriptRoot "..\.claude\decision.log") -Value $logLine
-Write-Host "Em ~1-2 min: .\dispatch-install-services.ps1 -Hostname '$Hostname' -Action Status" -ForegroundColor Cyan
+function Get-BlobSas([string]$name, [string]$perm, [string]$expiry) {
+    $sas = az storage blob generate-sas --account-name $StorageAccount --account-key $accountKey `
+        --container-name $Container --name $name --permissions $perm --expiry $expiry --https-only -o tsv
+    if ($LASTEXITCODE -ne 0 -or -not $sas) { throw "generate-sas de $name falhou" }
+    return "https://$StorageAccount.blob.core.windows.net/$Container/$name" + "?" + $sas
+}
+function Send-Blob([string]$file, [string]$name) {
+    az storage blob upload --account-name $StorageAccount --account-key $accountKey `
+        --container-name $Container --name $name --file $file --overwrite true | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "upload de $name falhou" }
+    return Get-BlobSas $name "r" $script:expiry
+}
+# Conteudo sensivel: PUT direto com SAS de escrita curta -- nunca em disco nem na
+# linha de comando do az.
+function Send-SecretBlob([string]$text, [string]$name) {
+    $w = (Get-Date).ToUniversalTime().AddMinutes(15).ToString("yyyy-MM-ddTHH:mmZ")
+    $wUrl = Get-BlobSas $name "cw" $w
+    Invoke-RestMethod -Method Put -Uri $wUrl -Headers @{ "x-ms-blob-type" = "BlockBlob" } `
+        -ContentType "application/json" -Body ([Text.Encoding]::UTF8.GetBytes($text)) -TimeoutSec 30 | Out-Null
+    return Get-BlobSas $name "r" $script:expiry
+}
+function Remove-Blob([string]$name) {
+    $ex = az storage blob exists --account-name $StorageAccount --account-key $accountKey `
+        --container-name $Container --name $name --query exists -o tsv
+    if ($LASTEXITCODE -eq 0 -and "$ex".Trim() -eq "false") { return $true }
+    az storage blob delete --account-name $StorageAccount --account-key $accountKey `
+        --container-name $Container --name $name | Out-Null
+    return ($LASTEXITCODE -eq 0)
+}
+
+try {
+    # Sondagem (so Install): quem ja tem token nao e recadastrado sem -Reenroll
+    $probe = @{}
+    $work = @()
+    if ($Action -eq "Install") {
+        Write-Section "Sondagem ($($targets.Count))"
+        $pr = Invoke-RemoteMany $targets $ProbeScript $Throttle
+        foreach ($t in $targets) {
+            $j = Get-TaggedJson $pr[$t.Id].Output "PRB"
+            if (-not $j) { [void]$pending.Add([pscustomobject]@{ M = $t; Why = "sondagem: $(if ($pr[$t.Id].Error) { $pr[$t.Id].Error } else { 'saida sem linha PRB' })" }); continue }
+            if ($j.taskRunning) { [void]$pending.Add([pscustomobject]@{ M = $t; Why = "instalacao anterior ainda rodando" }); continue }
+            $probe[$t.Id] = $j
+            $work += $t
+            Write-Host ("  {0,-22} companion={1} token={2} -> {3}" -f $t.Hostname, $(if ($j.companion) { $j.companion } else { "nao" }), $j.token,
+                $(if (-not $j.token -or $Reenroll) { "cadastrar" } else { "mantem token" }))
+        }
+    } else { $work = $targets }
+    if ($work.Count -eq 0) { Write-Host "nenhum alvo para disparar" -ForegroundColor Yellow; Show-Pending; return }
+
+    $needEnroll = @($work | Where-Object { $Action -eq "Install" -and ($Reenroll -or -not $probe[$_.Id].token) })
+    if ($needEnroll.Count -gt 0) {
+        $tenantKey = az keyvault secret show --vault-name $KeyVault --name $KeyVaultSecret --query value -o tsv
+        if ($LASTEXITCODE -ne 0 -or -not $tenantKey) { throw "nao consegui ler $KeyVaultSecret do Key Vault $KeyVault (rode 'az login')" }
+        $tenantKey = "$tenantKey".Trim()
+        if ($tenantKey -notmatch '^ipbt_') { $tenantKey = $null; throw "valor de $KeyVaultSecret fora do formato esperado (ipbt_...)" }
+    }
+
+    # Uploads compartilhados (SAS leitura 2h)
+    $accountKey = az storage account keys list --account-name $StorageAccount --query "[0].value" -o tsv
+    if (-not $accountKey) { throw "az CLI sem acesso ao storage (rode 'az login' e tente de novo)" }
+    $script:expiry = (Get-Date).ToUniversalTime().AddHours(2).ToString("yyyy-MM-ddTHH:mmZ")
+    $scriptSha = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash
+    $scriptUrl = Send-Blob $installer "ipban-install-services-$stamp-$runId.ps1"
+    $ipUrl = ""; $ipSha = ""; $cUrl = ""; $cSha = ""
+    if ($Action -eq "Install") {
+        $ipSha = (Get-FileHash -LiteralPath $pkgIpBan -Algorithm SHA256).Hash
+        $cSha = (Get-FileHash -LiteralPath $pkgComp -Algorithm SHA256).Hash
+        Write-Host "ipban-svc.zip sha256=$ipSha | companionagent-svc.zip sha256=$cSha"
+        $ipUrl = Send-Blob $pkgIpBan "ipban-svc-$stamp-$runId.zip"
+        $cUrl = Send-Blob $pkgComp "ipban-companion-svc-$stamp-$runId.zip"
+    }
+    Write-Host "upload OK (SAS expira em 2h)" -ForegroundColor Green
+
+    foreach ($t in $work) {
+        Write-Section "$($t.Hostname) ($($t.Location)) loja=$($t.StoreKey)"
+        $enrollUrl = ""; $enrollBlob = $null
+        if ($needEnroll -contains $t) {
+            $resp = $null
+            try {
+                $body = @{ externalId = $t.Id; hostname = $t.Hostname } | ConvertTo-Json -Compress
+                $resp = Invoke-RestMethod -Method Post -Uri "$CentralBaseUrl/api/sites/$($t.StoreKey)/machines" `
+                    -Headers @{ Authorization = "Bearer $tenantKey" } -ContentType "application/json; charset=utf-8" -Body ([Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 20
+            } catch {
+                $code = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { "sem resposta" }
+                Write-Host "  cadastro no central falhou (HTTP $code) -- maquina pulada" -ForegroundColor Red
+                [void]$rows.Add([pscustomobject]@{ Hostname = $t.Hostname; Loja = $t.StoreKey; Cadastro = "FALHOU ($code)"; Disparo = "-" })
+                continue
+            }
+            if (-not $resp -or "$($resp.token)" -notmatch '^ipbm_[A-Za-z0-9_-]+$' -or "$($resp.externalId)" -ne $t.Id) {
+                $resp = $null
+                Write-Host "  resposta do cadastro inesperada (sem token valido ou externalId diferente) -- maquina pulada" -ForegroundColor Red
+                [void]$rows.Add([pscustomobject]@{ Hostname = $t.Hostname; Loja = $t.StoreKey; Cadastro = "resposta invalida"; Disparo = "-" })
+                continue
+            }
+            $enrollBlob = "ipban-enroll-$([guid]::NewGuid().ToString('N')).json"
+            [void]$enrollBlobs.Add($enrollBlob)
+            $json = @{ centralUrl = $CentralBaseUrl; token = [string]$resp.token } | ConvertTo-Json -Compress
+            $resp = $null
+            try { $enrollUrl = Send-SecretBlob $json $enrollBlob }
+            catch {
+                Write-Host "  falha ao gravar o blob do cadastro ($($_.Exception.Message)) -- maquina pulada" -ForegroundColor Red
+                [void]$rows.Add([pscustomobject]@{ Hostname = $t.Hostname; Loja = $t.StoreKey; Cadastro = "blob falhou"; Disparo = "-" })
+                continue
+            } finally { $json = $null }
+            Write-Host "  cadastrado no central (machineId gravado no central; token so no blob da maquina)"
+        }
+        $remote = $RemoteTemplate.Replace("__SCRIPT_URL__", $scriptUrl).Replace("__SCRIPT_SHA__", $scriptSha).
+            Replace("__IPBAN_URL__", $ipUrl).Replace("__IPBAN_SHA__", $ipSha).
+            Replace("__COMP_URL__", $cUrl).Replace("__COMP_SHA__", $cSha).
+            Replace("__ENROLL_URL__", $enrollUrl).Replace("__COMPANION_DIR__", "$CompanionDir").
+            Replace("__ACTION__", $Action)
+        $r = (Invoke-RemoteMany @($t) $remote 1)[$t.Id]
+        if ($r.Output) { Write-Host $r.Output }
+        if ($r.Error) { Write-Host "  $($r.Error)" -ForegroundColor Yellow }
+        if ($enrollBlob -and $r.Output -and $r.Output -match "ENROLL_DOWNLOADED") {
+            if (Remove-Blob $enrollBlob) { $enrollBlobs.Remove($enrollBlob) }
+        }
+        $disp = if ($r.Output -match "(?m)^OK tarefa") { "OK" } elseif ($r.Output -match "(?m)^ERRO: (.*)$") { "ERRO: $($Matches[1].Trim())" } elseif ($r.NoResponse) { "sem resposta" } else { "?" }
+        if ($r.NoResponse) { [void]$pending.Add([pscustomobject]@{ M = $t; Why = "disparo sem resposta -- conferir com -Action Status" }) }
+        [void]$rows.Add([pscustomobject]@{ Hostname = $t.Hostname; Loja = $t.StoreKey; Cadastro = $(if ($enrollBlob) { "novo" } elseif ($Action -eq "Install") { "mantido" } else { "-" }); Disparo = $disp })
+    }
+} finally {
+    $tenantKey = $null
+    foreach ($b in @($enrollBlobs)) {
+        if ($accountKey -and (Remove-Blob $b)) { Write-Host "blob de cadastro $b apagado" }
+        else { Write-Host "ATENCAO: nao consegui apagar o blob $b (contem token) -- apague em $StorageAccount/$Container" -ForegroundColor Red }
+    }
+    $accountKey = $null
+}
+
+Write-Section "Resumo $Action"
+$rows | Format-Table -AutoSize | Out-String -Width 250 | Write-Host
+if ($rows.Count -gt 0) {
+    Write-DecisionLog $(if ($Action -eq "Install") { "IPBan+IPBanCompanion como servico via tarefa SYSTEM (blob+run_powershell), cadastro no central" } else { "remove IPBan+IPBanCompanion via tarefa SYSTEM (blob+run_powershell)" })
+}
+Show-Pending
+Write-Host "Em ~1-2 min: .\dispatch-install-services.ps1 <mesma selecao> -Action Status" -ForegroundColor Cyan
