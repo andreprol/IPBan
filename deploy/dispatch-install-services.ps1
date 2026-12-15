@@ -853,7 +853,24 @@ $r.netAgent = [bool](Get-Service -Name klnagent)
 $kl = $null
 foreach ($k in "HKLM:\SOFTWARE\WOW6432Node\KasperskyLab", "HKLM:\SOFTWARE\KasperskyLab") { if (Test-Path $k) { $kl = $k; break } }
 if (-not $kl) { $r.klReg = "ausente" }
-else { try { $null = Get-ChildItem $kl -ErrorAction Stop; $r.klReg = "legivel" } catch { $r.klReg = "bloqueado (" + $_.Exception.GetType().Name + ")" } }
+else {
+    try { $sub = @(Get-ChildItem $kl -ErrorAction Stop | ForEach-Object { $_.PSChildName }); $r.klReg = "legivel: " + (($sub | Select-Object -First 8) -join ",") }
+    catch { $r.klReg = "bloqueado (" + $_.Exception.GetType().Name + ")" }
+}
+$r.dirs = (@("$env:ProgramFiles\Kaspersky Lab", "${env:ProgramFiles(x86)}\Kaspersky Lab", "$env:ProgramData\Kaspersky Lab") | Where-Object { Test-Path $_ }) -join "; "
+$r.etapa = "wsc"; Out-Kav
+# Registro na Central de Seguranca do Windows: exe assinado ainda existe? Se nao,
+# e sobra de desinstalacao incompleta (DP-ESC 15/12/2026: KSOS[on] sem nada instalado).
+$wsc = @()
+foreach ($cls in "AntiVirusProduct", "FirewallProduct") {
+    try {
+        foreach ($w in @(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName $cls -OperationTimeoutSec 5 -ErrorAction Stop | Where-Object { "$($_.displayName)" -match 'Kaspersky' })) {
+            $exe = [Environment]::ExpandEnvironmentVariables("$($w.pathToSignedProductExe)")
+            $wsc += "{0}:{1} exe={2}" -f $cls, $w.displayName, $(if (-not $exe) { "vazio" } elseif (Test-Path -LiteralPath $exe) { "existe" } else { "SUMIU" })
+        }
+    } catch { $wsc += "${cls}:erro" }
+}
+$r.wsc = $wsc -join "; "
 $r.etapa = "antivirus"; Out-Kav
 try {
     $r.av = (@(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct -OperationTimeoutSec 5 -ErrorAction Stop |
@@ -876,9 +893,12 @@ $r.etapa = "fim"; Out-Kav
             continue
         }
         $prods = @($j.prods)
-        $tem = ($prods.Count -gt 0) -or [bool]$j.svcs
+        $inst = ($prods.Count -gt 0) -or ($j.svcs -and "$($j.svcs)" -notlike "erro:*") -or [bool]$j.procs
+        $resto = [bool]$j.wsc -or [bool]$j.dirs -or ("$($j.klReg)" -ne "ausente" -and $j.klReg)
         [void]$rows.Add([pscustomobject]@{
-            Hostname = $t.Hostname; StoreKey = $t.StoreKey; Id = $t.Id; Kaspersky = $(if ($tem) { "sim" } else { "nao" })
+            Hostname = $t.Hostname; StoreKey = $t.StoreKey; Id = $t.Id
+            Kaspersky = $(if ($inst) { "instalado" } elseif ($resto) { "sobra" } else { "nao" })
+            CentralSegurancaWindows = $j.wsc; Pastas = $j.dirs
             Produtos = (($prods | ForEach-Object { "$($_.name) $($_.ver)" }) -join " | ")
             MSI = (($prods | ForEach-Object { if ($_.msi) { "msi:$($_.code)" } else { "setup" } }) -join " | ")
             # MSI: UninstallString costuma ser "MsiExec /I{GUID}" (abre reparo); o certo e /x
@@ -892,11 +912,14 @@ $r.etapa = "fim"; Out-Kav
     }
     $csv = Join-Path $PSScriptRoot ("kaspersky-{0}.csv" -f (Get-Date -Format "yyyyMMdd-HHmmss"))
     $rows | Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding UTF8
-    $com = @($rows | Where-Object { $_.Kaspersky -eq "sim" })
-    Write-Section "Kaspersky encontrado em $($com.Count) de $($rows.Count) maquinas que responderam ($csv)"
+    $com = @($rows | Where-Object { $_.Kaspersky -ne "nao" })
+    $nInst = @($com | Where-Object { $_.Kaspersky -eq "instalado" }).Count
+    Write-Section "Kaspersky em $($com.Count) de $($rows.Count) maquinas que responderam: $nInst instalado, $($com.Count - $nInst) so sobra ($csv)"
     foreach ($x in $com) {
-        Write-Host ("  [{0}] loja={1}" -f $x.Hostname, $x.StoreKey) -ForegroundColor White
+        Write-Host ("  [{0}] loja={1}  -> {2}" -f $x.Hostname, $x.StoreKey, $x.Kaspersky.ToUpper()) -ForegroundColor White
         Write-Host ("     produtos : {0}" -f $x.Produtos)
+        Write-Host ("     WSC      : {0}" -f $x.CentralSegurancaWindows)
+        Write-Host ("     pastas   : {0}" -f $x.Pastas)
         Write-Host ("     tipo     : {0}   NoRemove={1}" -f $x.MSI, $x.NoRemove)
         Write-Host ("     desinst. : {0}" -f $x.Desinstalador)
         Write-Host ("     gerencia : klnagent={0}   registro KasperskyLab={1}" -f $x.AgenteGerencia, $x.RegistroKL)
@@ -904,7 +927,7 @@ $r.etapa = "fim"; Out-Kav
         Write-Host ("     Windows  : antivirus={0}   Defender={1}" -f $x.AntivirusWindows, $x.Defender)
         if ($x.Etapa -ne "fim") { Write-Host ("     PARCIAL  : parou na etapa '{0}' (canal mata o PowerShell aos 30s)" -f $x.Etapa) -ForegroundColor Yellow }
     }
-    $parc = @($rows | Where-Object { $_.Etapa -ne "fim" -and $_.Kaspersky -ne "sim" })
+    $parc = @($rows | Where-Object { $_.Etapa -ne "fim" -and $_.Kaspersky -eq "nao" })
     if ($parc.Count -gt 0) { Write-Host "resultado parcial (sem Kaspersky ate onde leu): $(($parc | ForEach-Object { "$($_.Hostname)@$($_.Etapa)" }) -join ', ')" -ForegroundColor Yellow }
     $ag = @($com | Where-Object { $_.AgenteGerencia -eq $true })
     if ($ag.Count -gt 0) { Write-Host "com agente de gerencia (klnagent; senha/politica costuma vir do console): $(($ag | ForEach-Object { $_.Hostname }) -join ', ')" -ForegroundColor Yellow }
