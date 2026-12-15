@@ -101,6 +101,25 @@ maquina perder saida TCP para o servidor do Delirio:443. Estado original em
 10d. Problema numa maquina: `.\dispatch-install-services.ps1 -Hostname "^<HOST>$" -Action FirewallRollback`
 10e. Inventory de novo (passo 10) para a lista nova de aptas.
 
+## D3. Alvo real: maquinas com RDP publicado na internet (15/12/2026)
+
+O IPBan nao bane IP interno (ProcessInternalIPAddresses=false): so ajuda onde a internet
+alcanca a maquina. Cruzamento do NAT dos 10 pfSense com `inventory-20261215-122533.csv`
+(IPv4 + porta RDP real), so regras ativas e porta que a maquina escuta de fato:
+
+- EC aptas (firewall ligado, sem terceiro) -- instalar primeiro: DP2-ESC, MARIANA-ESC,
+  Olivia-Esc, SERGIO (`-Hostname "^S.RGIO$"`). `-Hostname` aceita 1 maquina por vez.
+- EC com Kaspersky Small Office Security: DANIELA-ESC (firewall ligado, como o Bruno), DP-ESC e
+  SECRETARIA-ESC (firewall desligado) -- decidir.
+- EC com RDPGuard ja protegendo: KIONE-ESC, PAM-ESC, WIN-RS6C9BGDIJ5 -- nao instalar por cima.
+- Gavea: TERMGAVEA2, TERMGAVEA4 (TERM/Aloha, firewall desligado) -- espera a decisao do Aloha.
+- Bruno: ja instalado.
+- Citta e Barra Shopping: NAT ainda nao lido (aviso de certificado no Chrome).
+- NAT apontando pra porta que ninguem escuta (limpar no pfSense): TERMGAVEA1/5/6, GERENTE-GAV,
+  VTT-RSUL; Ipanema 59655 -> 192.168.18.202 (sem maquina no inventario).
+- Publicados sem agent do Delirio (fora do alcance do dispatcher): EC .197 .198 .199 .202 .207
+  .212 .236-.239 .244 (CONSOLIDADO, 3389) .245 .249 .254; Gavea .232 .254.
+
 ## E. Bruno primeiro
 
 FEITO 15/12/2026 10:46: token mantido, override false/false imposto (antes estava ausente =
