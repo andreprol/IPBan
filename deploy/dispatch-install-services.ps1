@@ -74,6 +74,13 @@
                  processos, agente de gerencia klnagent, se a autodefesa bloqueia ler
                  HKLM\...\KasperskyLab, antivirus registrado no Windows e estado do Defender.
                  Grava deploy\kaspersky-<data>.csv (gitignored). Base para a desinstalacao.
+      KasperskyWscClean  remove da Central de Seguranca do Windows (root/SecurityCenter2,
+                 FirewallProduct) o registro de firewall do Kaspersky cujo exe nao existe mais
+                 (sobra que faz o FirewallOn recusar). Exe presente fica; processo Kaspersky rodando
+                 = nada alterado. AntiVirusProduct nao e tocado (Defender). Registro do que saiu em
+                 C:\ProgramData\IPBanSaaS\wsc-kaspersky-removido-<data>.json + reg export do Provider da WSC
+                 (nao ha restauracao automatica). Rodar o FirewallOn em seguida: sem a entrada, o Windows
+                 passa a avisar Firewall desligado.
     -ExcludeHostname <regex>: tira da selecao (ex.: 'BOH|^TERM' deixa Aloha de fora).
 
     -DryRun: lista alvos, exclusoes, loja de cada um e os passos, SEM rede alem do
@@ -100,7 +107,7 @@ param(
     [Parameter(Mandatory, ParameterSetName = "Hostname")][string]$Hostname,
     [Parameter(Mandatory, ParameterSetName = "Location")][string]$Location,
     [Parameter(Mandatory, ParameterSetName = "All")][switch]$All,
-    [ValidateSet("Inventory", "Install", "Status", "Uninstall", "SetCentralUrl", "FirewallOn", "FirewallRollback", "KasperskyProbe")][string]$Action = "Install",
+    [ValidateSet("Inventory", "Install", "Status", "Uninstall", "SetCentralUrl", "FirewallOn", "FirewallRollback", "KasperskyProbe", "KasperskyWscClean")][string]$Action = "Install",
     # Regex: hostnames que saem da selecao (vale para qualquer acao)
     [string]$ExcludeHostname,
     [switch]$BohFirst,
@@ -171,7 +178,7 @@ function Write-Section([string]$t) { Write-Host ""; Write-Host "== $t ==" -Foreg
 # ---------------------------------------------------------------------------
 # 0. Parametros
 if ($PSCmdlet.ParameterSetName -ne "Hostname" -and -not $PSBoundParameters.ContainsKey("Action")) {
-    throw "com -Location/-All informe -Action explicitamente (Inventory, Install, Status, Uninstall, SetCentralUrl, FirewallOn, FirewallRollback, KasperskyProbe)"
+    throw "com -Location/-All informe -Action explicitamente (Inventory, Install, Status, Uninstall, SetCentralUrl, FirewallOn, FirewallRollback, KasperskyProbe, KasperskyWscClean)"
 }
 if ($MachinesJsonPath -and -not $DryRun) { throw "-MachinesJsonPath so vale com -DryRun (ids falsos nunca vao pra API)" }
 if ($Action -eq "SetCentralUrl" -and -not $CentralUrl) { throw "-CentralUrl obrigatorio com -Action SetCentralUrl" }
@@ -303,6 +310,12 @@ if ($DryRun) {
             Write-Host "  por alvo (ate $Throttle em paralelo): run_powershell SO LEITURA -> Uninstall do registro (Kaspersky: versao, MSI/setup, desinstalador),"
             Write-Host "     servicos/processos, klnagent (agente de gerencia), leitura do registro KasperskyLab (autodefesa), antivirus do Windows, Defender"
             Write-Host "  grava deploy\kaspersky-<data>.csv (gitignored)"
+        }
+        "KasperskyWscClean" {
+            Write-Host "  por alvo (ate $Throttle em paralelo): run_powershell -> se avp/avpui/ksde/ksdeui rodando: nada alterado"
+            Write-Host "     le root/SecurityCenter2 FirewallProduct com 'Kaspersky' (AntiVirusProduct nao); exe existe ou sem caminho -> mantem"
+            Write-Host "     exe nao existe -> grava wsc-kaspersky-removido-<data>.json + reg export do Provider em C:\ProgramData\IPBanSaaS e Remove-CimInstance"
+            Write-Host "     confere o que restou + firewall de terceiro (o mesmo teste do FirewallOn); depois rodar o FirewallOn"
         }
         "FirewallOn" {
             Write-Host "  por alvo (ate $Throttle em paralelo): run_powershell ->"
@@ -931,6 +944,106 @@ $r.etapa = "fim"; Out-Kav
     if ($parc.Count -gt 0) { Write-Host "resultado parcial (sem Kaspersky ate onde leu): $(($parc | ForEach-Object { "$($_.Hostname)@$($_.Etapa)" }) -join ', ')" -ForegroundColor Yellow }
     $ag = @($com | Where-Object { $_.AgenteGerencia -eq $true })
     if ($ag.Count -gt 0) { Write-Host "com agente de gerencia (klnagent; senha/politica costuma vir do console): $(($ag | ForEach-Object { $_.Hostname }) -join ', ')" -ForegroundColor Yellow }
+    Show-Pending
+    return
+}
+
+# --- KasperskyWscClean --------------------------------------------------------
+# Probe 15/12/2026: nenhum Kaspersky rodando na frota, mas 5 maquinas ficaram com o
+# registro do Kaspersky Small Office Security na Central de Seguranca do Windows
+# (FirewallProduct/AntiVirusProduct) apontando pra um exe que nao existe mais. O
+# FirewallOn ve esse "firewall de terceiro" e recusa. Aqui: remove SO a instancia
+# Kaspersky cujo pathToSignedProductExe nao existe; exe presente fica. Nada roda se
+# houver processo do Kaspersky. Backup das propriedades em
+# C:\ProgramData\IPBanSaaS\wsc-kaspersky-removido-<data>.json antes de remover. So FirewallProduct.
+if ($Action -eq "KasperskyWscClean") {
+    $kwsc = @'
+$r = [ordered]@{ ok = $false; etapa = "inicio"; removed = 0 }
+function Out-Kw { "KWSC " + ($r | ConvertTo-Json -Compress -Depth 4) }
+# Caminho do WSC -> existe? (sem aspas, variaveis expandidas). Vazio = $null (indeterminado)
+function Test-WscExe([string]$p) {
+    $p = [Environment]::ExpandEnvironmentVariables("$p".Trim().Trim('"'))
+    if (-not $p) { return $null }
+    return [bool](Test-Path -LiteralPath $p)
+}
+# Orfa = exe do produto informado e inexistente E exe de relatorio vazio ou inexistente.
+function Test-WscOrphan($w) {
+    $pe = Test-WscExe $w.pathToSignedProductExe
+    $re = Test-WscExe $w.pathToSignedReportingExe
+    return ($pe -eq $false) -and ($re -ne $true)
+}
+try {
+    $ErrorActionPreference = "Stop"
+    $run = @(Get-Process -Name avp, avpui, ksde, ksdeui -ErrorAction SilentlyContinue | ForEach-Object { $_.Name } | Select-Object -Unique)
+    if ($run.Count -gt 0) { throw "Kaspersky rodando ($($run -join ',')): nada alterado" }
+    $r.etapa = "ler"
+    # So FirewallProduct: e o que o FirewallOn checa. AntiVirusProduct fica (apagar
+    # poderia religar o Defender se o outro AV nao estiver registrado como ativo).
+    $orf = @(); $keep = @()
+    foreach ($w in @(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName FirewallProduct -OperationTimeoutSec 5 -ErrorAction Stop | Where-Object { "$($_.displayName)" -match 'Kaspersky' })) {
+        if (Test-WscOrphan $w) { $orf += $w } else { $keep += "$($w.displayName) (exe existe ou sem caminho)" }
+    }
+    $r.kept = $keep -join "; "
+    $r.found = $orf.Count
+    if ($orf.Count -gt 0) {
+        $r.etapa = "registro"
+        $dir = Join-Path $env:ProgramData "IPBanSaaS"
+        if (-not (Test-Path -LiteralPath $dir)) {
+            $null = New-Item -ItemType Directory -Path $dir
+            $null = & icacls.exe $dir /inheritance:r /grant "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" 2>&1
+        }
+        if ((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$dir e reparse point: nada alterado" }
+        $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+        $bk = Join-Path $dir "wsc-kaspersky-removido-$stamp.json"
+        $items = @($orf | ForEach-Object { [ordered]@{ displayName = "$($_.displayName)"; instanceGuid = "$($_.instanceGuid)"
+            pathToSignedProductExe = "$($_.pathToSignedProductExe)"; pathToSignedReportingExe = "$($_.pathToSignedReportingExe)"
+            productState = "$($_.productState)"; timestamp = "$($_.timestamp)" } })
+        [IO.File]::WriteAllText($bk, (ConvertTo-Json -InputObject $items -Depth 4), [Text.Encoding]::ASCII)
+        $r.backup = $bk
+        # Copia da chave do provedor da WSC (melhor esforco; pode nao existir no Windows 11)
+        $reg = Join-Path $dir "wsc-provider-$stamp.reg"
+        $null = & reg.exe export "HKLM\SOFTWARE\Microsoft\Security Center\Provider" $reg /y 2>&1
+        $r.regExport = $(if ($LASTEXITCODE -eq 0) { $reg } else { "nao exportado (exit $LASTEXITCODE)" })
+        $r.etapa = "remover"; Out-Kw
+        $errs = @()
+        foreach ($o in $orf) {
+            try { Remove-CimInstance -InputObject $o -OperationTimeoutSec 5 -ErrorAction Stop; $r.removed++ }
+            catch { $errs += "$($o.displayName): " + "$($_.Exception.Message)".Trim() }
+            Out-Kw
+        }
+        if ($errs.Count) { $r.err = $errs -join "; " }
+    }
+    $r.etapa = "conferir"
+    $r.left = @(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName FirewallProduct -OperationTimeoutSec 5 -ErrorAction Stop |
+        Where-Object { "$($_.displayName)" -match 'Kaspersky' -and (Test-WscOrphan $_) }).Count
+__FW3P__
+    $r.fw3p = if ($fw3pErr) { "erro: $fw3pErr" } elseif ($fw3p.Count) { $fw3p -join "; " } else { "nao" }
+    # OK = sem orfao restante, sem erro E o FirewallOn passaria (nenhum firewall de terceiro)
+    $r.ok = ($r.left -eq 0) -and -not $r.err -and ($r.fw3p -eq "nao")
+} catch { $r.err = (@($r.err, ("[$($r.etapa)] " + "$($_.Exception.Message)".Trim())) | Where-Object { $_ }) -join "; " }
+$r.etapa = "fim"; Out-Kw
+'@
+    $res = Invoke-RemoteMany $targets $kwsc.Replace("__FW3P__", $Fw3pSnippet) $Throttle
+    Write-Section "Limpeza do registro orfao do Kaspersky (firewall) na Central de Seguranca do Windows"
+    Write-Host "  depois dela o Windows pode avisar Firewall desligado ate o FirewallOn rodar: rodar o FirewallOn em seguida" -ForegroundColor Yellow
+    foreach ($t in $targets) {
+        $r = $res[$t.Id]
+        $j = Get-TaggedJson $r.Output "KWSC"
+        if (-not $j) {
+            [void]$pending.Add([pscustomobject]@{ M = $t; Why = $(if ($r.Error) { $r.Error } else { "saida sem linha KWSC" }) })
+            continue
+        }
+        $cor = if ($j.ok) { "Green" } else { "Yellow" }
+        Write-Host ("  [{0}] {1}  orfaos={2} removidos={3} restam={4}" -f $t.Hostname, $(if ($j.ok) { "OK" } else { "ATENCAO" }), $j.found, $j.removed, $j.left) -ForegroundColor $cor
+        if ($j.kept) { Write-Host "     mantido  : $($j.kept)" }
+        if ($j.backup) { Write-Host "     removido : $($j.backup)" }
+        if ($j.regExport) { Write-Host "     reg      : $($j.regExport)" }
+        Write-Host "     firewall de terceiro agora: $($j.fw3p)  (precisa 'nao' pro FirewallOn aceitar)"
+        if ($j.err) { Write-Host "     erro     : $($j.err)" -ForegroundColor Red }
+        if ($j.etapa -ne "fim") { Write-Host "     PARCIAL  : parou na etapa '$($j.etapa)'" -ForegroundColor Yellow }
+        if (-not $j.ok) { [void]$pending.Add([pscustomobject]@{ M = $t; Why = $(if ($j.err) { $j.err } elseif ($j.left) { "restam $($j.left) registro(s) orfao(s)" } else { "firewall de terceiro ainda registrado: $($j.fw3p) (FirewallOn recusaria)" }) }) }
+    }
+    Write-DecisionLog "remove registro orfao do Kaspersky (exe inexistente) de root/SecurityCenter2 FirewallProduct; o que saiu em ProgramData\IPBanSaaS\wsc-kaspersky-removido-*.json + reg export do Provider"
     Show-Pending
     return
 }
