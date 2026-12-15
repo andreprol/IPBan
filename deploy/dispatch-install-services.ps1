@@ -69,6 +69,11 @@
                  Idempotente: perfil ja ligado fica como esta.
       FirewallRollback  volta os perfis ao estado do firewall-before.json e remove a
                  regra se foi o FirewallOn que a criou.
+      KasperskyProbe  so leitura: produtos Kaspersky do registro de desinstalacao (versao,
+                 MSI ou setup, UninstallString/QuietUninstallString, NoRemove), servicos e
+                 processos, agente de gerencia klnagent, se a autodefesa bloqueia ler
+                 HKLM\...\KasperskyLab, antivirus registrado no Windows e estado do Defender.
+                 Grava deploy\kaspersky-<data>.csv (gitignored). Base para a desinstalacao.
     -ExcludeHostname <regex>: tira da selecao (ex.: 'BOH|^TERM' deixa Aloha de fora).
 
     -DryRun: lista alvos, exclusoes, loja de cada um e os passos, SEM rede alem do
@@ -95,7 +100,7 @@ param(
     [Parameter(Mandatory, ParameterSetName = "Hostname")][string]$Hostname,
     [Parameter(Mandatory, ParameterSetName = "Location")][string]$Location,
     [Parameter(Mandatory, ParameterSetName = "All")][switch]$All,
-    [ValidateSet("Inventory", "Install", "Status", "Uninstall", "SetCentralUrl", "FirewallOn", "FirewallRollback")][string]$Action = "Install",
+    [ValidateSet("Inventory", "Install", "Status", "Uninstall", "SetCentralUrl", "FirewallOn", "FirewallRollback", "KasperskyProbe")][string]$Action = "Install",
     # Regex: hostnames que saem da selecao (vale para qualquer acao)
     [string]$ExcludeHostname,
     [switch]$BohFirst,
@@ -166,7 +171,7 @@ function Write-Section([string]$t) { Write-Host ""; Write-Host "== $t ==" -Foreg
 # ---------------------------------------------------------------------------
 # 0. Parametros
 if ($PSCmdlet.ParameterSetName -ne "Hostname" -and -not $PSBoundParameters.ContainsKey("Action")) {
-    throw "com -Location/-All informe -Action explicitamente (Inventory, Install, Status, Uninstall, SetCentralUrl, FirewallOn, FirewallRollback)"
+    throw "com -Location/-All informe -Action explicitamente (Inventory, Install, Status, Uninstall, SetCentralUrl, FirewallOn, FirewallRollback, KasperskyProbe)"
 }
 if ($MachinesJsonPath -and -not $DryRun) { throw "-MachinesJsonPath so vale com -DryRun (ids falsos nunca vao pra API)" }
 if ($Action -eq "SetCentralUrl" -and -not $CentralUrl) { throw "-CentralUrl obrigatorio com -Action SetCentralUrl" }
@@ -294,6 +299,11 @@ if ($DryRun) {
             Write-Host "     por maquina: ultimo heartbeat (ATRASADO se > 5 min) e lista aplicada, casando externalId == id do Delirio"
         }
         "SetCentralUrl" { Write-Host "  por alvo: run_powershell -> CentralServerBaseUrl=$CentralUrl no appsettings do Companion + restart do servico" }
+        "KasperskyProbe" {
+            Write-Host "  por alvo (ate $Throttle em paralelo): run_powershell SO LEITURA -> Uninstall do registro (Kaspersky: versao, MSI/setup, desinstalador),"
+            Write-Host "     servicos/processos, klnagent (agente de gerencia), leitura do registro KasperskyLab (autodefesa), antivirus do Windows, Defender"
+            Write-Host "  grava deploy\kaspersky-<data>.csv (gitignored)"
+        }
         "FirewallOn" {
             Write-Host "  por alvo (ate $Throttle em paralelo): run_powershell ->"
             Write-Host "     1) le os perfis (ActiveStore); todos ligados -> nada a fazer"
@@ -806,6 +816,98 @@ if ($Action -eq "Status") {
     if ($warn.Count -gt 0) { Write-Host "override fora do imposto (handler/internas != false): $(($warn | ForEach-Object { $_.Hostname }) -join ', ')" -ForegroundColor Red }
     $late = @($rows | Where-Object { $_.Central -match "ATRASADO|sem cadastro" })
     if ($late.Count -gt 0) { Write-Host "central: heartbeat atrasado ou sem cadastro: $(($late | ForEach-Object { $_.Hostname }) -join ', ')" -ForegroundColor Yellow }
+    Show-Pending
+    return
+}
+
+# --- KasperskyProbe (so leitura) ----------------------------------------------
+# Antes de tentar desinstalar o Kaspersky em segundo plano: versao, desinstalador
+# (MSI ou setup), agente de gerencia (klnagent -> a senha/politica vem do console)
+# e se a autodefesa bloqueia a leitura do registro do produto. Nada e alterado.
+if ($Action -eq "KasperskyProbe") {
+    $kav = @'
+$ErrorActionPreference = "SilentlyContinue"
+$r = [ordered]@{}
+function Get-Cut([string]$s) { if ($s.Length -gt 200) { $s.Substring(0, 200) + "..." } else { $s } }
+$prods = @()
+foreach ($k in "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*", "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*") {
+    foreach ($p in @(Get-ItemProperty $k | Where-Object { "$($_.DisplayName) $($_.Publisher)" -match 'Kaspersky' })) {
+        $prods += [ordered]@{
+            name = "$($p.DisplayName)"; ver = "$($p.DisplayVersion)"; msi = ("$($p.WindowsInstaller)" -eq "1")
+            code = "$($p.PSChildName)"; un = (Get-Cut "$($p.UninstallString)"); quiet = (Get-Cut "$($p.QuietUninstallString)")
+            noRemove = ("$($p.NoRemove)" -eq "1")
+        }
+    }
+}
+$r.prods = $prods
+# Imprime o parcial a cada etapa: se o canal matar o PowerShell aos 30s, o host
+# fica com a ultima linha KAV (e $r.etapa diz onde parou).
+function Out-Kav { "KAV " + ($r | ConvertTo-Json -Compress -Depth 4) }
+$r.etapa = "servicos"; Out-Kav
+try {
+    $r.svcs = (@(Get-CimInstance Win32_Service -Filter "DisplayName LIKE '%Kaspersky%' OR PathName LIKE '%Kaspersky%'" -OperationTimeoutSec 8 -ErrorAction Stop |
+        ForEach-Object { "{0}[{1}/{2}]" -f $_.Name, $_.State, $_.StartMode }) -join "; ")
+} catch { $r.svcs = "erro: " + "$($_.Exception.Message)".Trim() }
+$r.procs = (@(Get-Process -Name avp, avpui, klnagent, ksde, ksdeui | ForEach-Object { $_.Name } | Select-Object -Unique) -join ",")
+$r.netAgent = [bool](Get-Service -Name klnagent)
+$kl = $null
+foreach ($k in "HKLM:\SOFTWARE\WOW6432Node\KasperskyLab", "HKLM:\SOFTWARE\KasperskyLab") { if (Test-Path $k) { $kl = $k; break } }
+if (-not $kl) { $r.klReg = "ausente" }
+else { try { $null = Get-ChildItem $kl -ErrorAction Stop; $r.klReg = "legivel" } catch { $r.klReg = "bloqueado (" + $_.Exception.GetType().Name + ")" } }
+$r.etapa = "antivirus"; Out-Kav
+try {
+    $r.av = (@(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct -OperationTimeoutSec 5 -ErrorAction Stop |
+        ForEach-Object { "{0}[{1}]" -f $_.displayName, $(if ((([int64]$_.productState -shr 12) -band 0xF) -eq 1) { "on" } else { "off" }) } | Select-Object -Unique) -join "; ")
+} catch { $r.av = "erro: " + "$($_.Exception.Message)".Trim() }
+$r.etapa = "defender"; Out-Kav
+try {
+    $mp = Get-CimInstance -Namespace root/Microsoft/Windows/Defender -ClassName MSFT_MpComputerStatus -OperationTimeoutSec 8 -ErrorAction Stop
+    $r.defender = "$($mp.AMRunningMode) rt=$($mp.RealTimeProtectionEnabled)"
+} catch { $r.defender = "erro: " + "$($_.Exception.Message)".Trim() }
+$r.etapa = "fim"; Out-Kav
+'@
+    $res = Invoke-RemoteMany $targets $kav $Throttle
+    $rows = New-Object System.Collections.ArrayList
+    foreach ($t in $targets) {
+        $r = $res[$t.Id]
+        $j = Get-TaggedJson $r.Output "KAV"
+        if (-not $j) {
+            [void]$pending.Add([pscustomobject]@{ M = $t; Why = $(if ($r.Error) { $r.Error } else { "saida sem linha KAV" }) })
+            continue
+        }
+        $prods = @($j.prods)
+        $tem = ($prods.Count -gt 0) -or [bool]$j.svcs
+        [void]$rows.Add([pscustomobject]@{
+            Hostname = $t.Hostname; StoreKey = $t.StoreKey; Id = $t.Id; Kaspersky = $(if ($tem) { "sim" } else { "nao" })
+            Produtos = (($prods | ForEach-Object { "$($_.name) $($_.ver)" }) -join " | ")
+            MSI = (($prods | ForEach-Object { if ($_.msi) { "msi:$($_.code)" } else { "setup" } }) -join " | ")
+            # MSI: UninstallString costuma ser "MsiExec /I{GUID}" (abre reparo); o certo e /x
+            Desinstalador = (($prods | ForEach-Object { if ($_.msi -and $_.code) { "msiexec /x $($_.code) /qn" } elseif ($_.quiet) { "quiet: $($_.quiet)" } else { $_.un } }) -join " | ")
+            UninstallString = (($prods | ForEach-Object { $_.un }) -join " | ")
+            Etapa = $j.etapa
+            NoRemove = (($prods | ForEach-Object { $_.noRemove }) -join "|")
+            AgenteGerencia = $j.netAgent; RegistroKL = $j.klReg; Servicos = $j.svcs; Processos = $j.procs
+            AntivirusWindows = $j.av; Defender = $j.defender
+        })
+    }
+    $csv = Join-Path $PSScriptRoot ("kaspersky-{0}.csv" -f (Get-Date -Format "yyyyMMdd-HHmmss"))
+    $rows | Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding UTF8
+    $com = @($rows | Where-Object { $_.Kaspersky -eq "sim" })
+    Write-Section "Kaspersky encontrado em $($com.Count) de $($rows.Count) maquinas que responderam ($csv)"
+    foreach ($x in $com) {
+        Write-Host ("  [{0}] loja={1}" -f $x.Hostname, $x.StoreKey) -ForegroundColor White
+        Write-Host ("     produtos : {0}" -f $x.Produtos)
+        Write-Host ("     tipo     : {0}   NoRemove={1}" -f $x.MSI, $x.NoRemove)
+        Write-Host ("     desinst. : {0}" -f $x.Desinstalador)
+        Write-Host ("     gerencia : klnagent={0}   registro KasperskyLab={1}" -f $x.AgenteGerencia, $x.RegistroKL)
+        Write-Host ("     servicos : {0}   processos: {1}" -f $x.Servicos, $x.Processos)
+        Write-Host ("     Windows  : antivirus={0}   Defender={1}" -f $x.AntivirusWindows, $x.Defender)
+        if ($x.Etapa -ne "fim") { Write-Host ("     PARCIAL  : parou na etapa '{0}' (canal mata o PowerShell aos 30s)" -f $x.Etapa) -ForegroundColor Yellow }
+    }
+    $parc = @($rows | Where-Object { $_.Etapa -ne "fim" -and $_.Kaspersky -ne "sim" })
+    if ($parc.Count -gt 0) { Write-Host "resultado parcial (sem Kaspersky ate onde leu): $(($parc | ForEach-Object { "$($_.Hostname)@$($_.Etapa)" }) -join ', ')" -ForegroundColor Yellow }
+    $ag = @($com | Where-Object { $_.AgenteGerencia -eq $true })
+    if ($ag.Count -gt 0) { Write-Host "com agente de gerencia (klnagent; senha/politica costuma vir do console): $(($ag | ForEach-Object { $_.Hostname }) -join ', ')" -ForegroundColor Yellow }
     Show-Pending
     return
 }
