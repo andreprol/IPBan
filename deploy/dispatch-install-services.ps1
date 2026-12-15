@@ -25,7 +25,8 @@
 
     Acoes:
       Inventory  so leitura: firewall (perfis ligados), disco livre C:, RAM, Windows,
-                 IPBan/RDPGuard presentes, porta 3389 escutando, firewall de terceiro
+                 IPBan/RDPGuard presentes, RDP (ligado, porta real do registro, escutando),
+                 IPv4 locais (cruzar com o NAT do pfSense), firewall de terceiro
                  (SecurityCenter2, ex.: Kaspersky). Grava
                  deploy\inventory-<data>.csv (gitignored) e lista quem NAO esta apto.
       Install    por maquina: (1) sonda se o Companion ja tem token; (2) sem token
@@ -839,7 +840,21 @@ $s = @(Get-Service -Name "*rdpguard*"); if ($s.Count) { $rg += "servico:$($s[0].
 if (Get-Process -Name "*rdpguard*") { $rg += "processo" }
 foreach ($d in @("$env:ProgramFiles\RdpGuard", "${env:ProgramFiles(x86)}\RdpGuard")) { if (Test-Path $d) { $rg += $d } }
 $r.rdpguard = if ($rg) { $rg -join "+" } else { "nao" }
-$r.rdp3389 = (@(Get-NetTCPConnection -State Listen -LocalPort 3389).Count -gt 0)
+# Porta RDP real: o NAT do Escritorio Central publica RDP em portas 456xx (nao 3389)
+$deny = $null
+foreach ($k in "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services", "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server") {
+    $v = (Get-ItemProperty $k).fDenyTSConnections
+    if ($null -ne $v) { $deny = [int]$v; break }
+}
+$r.rdpOn = if ($null -eq $deny) { $null } else { $deny -eq 0 }
+$rp = Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp"
+$r.rdpPort = if ($rp -and $rp.PortNumber) { [int]$rp.PortNumber } else { $null }
+if (Get-Command Get-NetTCPConnection) {
+    $ls = @(Get-NetTCPConnection -State Listen | ForEach-Object { [int]$_.LocalPort })
+    $r.rdp3389 = ($ls -contains 3389)
+    $r.rdpListen = if ($r.rdpPort) { $ls -contains $r.rdpPort } else { $null }
+    $r.ipv4 = (@(Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" } | ForEach-Object { $_.IPAddress }) -join " ")
+} else { $r.rdp3389 = $null; $r.rdpListen = $null; $r.ipv4 = "erro: sem NetTCPIP" }
 "INV " + ($r | ConvertTo-Json -Compress)
 '@
     $res = Invoke-RemoteMany $targets $inv.Replace("__FW3P__", $Fw3pSnippet) $Throttle
@@ -865,6 +880,7 @@ $r.rdp3389 = (@(Get-NetTCPConnection -State Listen -LocalPort 3389).Count -gt 0)
             FwDomain = $j.fwDomain; FwPrivate = $j.fwPrivate; FwPublic = $j.fwPublic; FwTerceiro = $j.fw3p
             FreeGB_C = $j.freeGB; RamGB = $j.ramGB; Windows = $j.windows
             IPBan = $j.ipban; Companion = $j.companion; RDPGuard = $j.rdpguard; Rdp3389 = $j.rdp3389
+            RdpOn = $j.rdpOn; RdpPort = $j.rdpPort; RdpListen = $j.rdpListen; IPv4 = $j.ipv4
             Apto = $(if ($j -and $why.Count -eq 0) { "sim" } elseif ($j) { "NAO" } else { "sem dados" })
             Motivo = ($why -join "; ")
         })
@@ -874,13 +890,14 @@ $r.rdp3389 = (@(Get-NetTCPConnection -State Listen -LocalPort 3389).Count -gt 0)
         [void]$rows.Add([pscustomobject]@{
             Hostname = $p.M.Hostname; Location = $p.M.Location; StoreKey = $p.M.StoreKey; Id = $p.M.Id; Status = $p.M.Status
             Respondeu = $false; FwDomain = $null; FwPrivate = $null; FwPublic = $null; FwTerceiro = $null; FreeGB_C = $null; RamGB = $null; Windows = $null
-            IPBan = $null; Companion = $null; RDPGuard = $null; Rdp3389 = $null; Apto = "pendente"; Motivo = $p.Why
+            IPBan = $null; Companion = $null; RDPGuard = $null; Rdp3389 = $null
+            RdpOn = $null; RdpPort = $null; RdpListen = $null; IPv4 = $null; Apto = "pendente"; Motivo = $p.Why
         })
     }
     $csv = Join-Path $PSScriptRoot ("inventory-{0}.csv" -f (Get-Date -Format "yyyyMMdd-HHmmss"))
     $rows | Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding UTF8
     Write-Section "Inventario: $csv"
-    $rows | Where-Object { $_.Respondeu } | Format-Table Hostname, StoreKey, FwDomain, FwPrivate, FwPublic, FwTerceiro, FreeGB_C, RamGB, IPBan, RDPGuard, Rdp3389, Apto -AutoSize | Out-String -Width 280 | Write-Host
+    $rows | Where-Object { $_.Respondeu } | Format-Table Hostname, StoreKey, FwDomain, FwPrivate, FwPublic, FwTerceiro, FreeGB_C, RamGB, IPBan, RDPGuard, RdpPort, RdpListen, Apto -AutoSize | Out-String -Width 280 | Write-Host
     $bad = @($rows | Where-Object { $_.Apto -eq "NAO" })
     Write-Section "NAO aptos ($($bad.Count))"
     $bad | ForEach-Object { Write-Host ("  - {0} ({1}): {2}" -f $_.Hostname, $_.StoreKey, $_.Motivo) -ForegroundColor Red }
@@ -891,8 +908,10 @@ $r.rdp3389 = (@(Get-NetTCPConnection -State Listen -LocalPort 3389).Count -gt 0)
         Write-Host "firewall de terceiro registrado ou nao verificado ($($f3.Count)) -- FirewallOn recusa; com [on] o IPBan (regras do Windows) tende a nao ter efeito:" -ForegroundColor Yellow
         $f3 | Group-Object FwTerceiro | ForEach-Object { Write-Host ("  {0} ({1}): {2}" -f $_.Name, $_.Count, (($_.Group | ForEach-Object { $_.Hostname }) -join ', ')) -ForegroundColor Yellow }
     }
-    $rdp = @($rows | Where-Object { $_.Rdp3389 -eq $true })
-    Write-Host ("RDP escutando na porta 3389 (RDP em outra porta nao entra aqui) ({0}): {1}" -f $rdp.Count, (($rdp | ForEach-Object { "$($_.Hostname)[$($_.Apto)]" }) -join ', '))
+    $rdp = @($rows | Where-Object { $_.RdpListen -eq $true })
+    Write-Host ("RDP escutando na porta configurada ({0}): {1}" -f $rdp.Count, (($rdp | ForEach-Object { "$($_.Hostname):$($_.RdpPort)[$($_.Apto)]" }) -join ', '))
+    $rdpDead = @($rows | Where-Object { $_.RdpOn -eq $true -and $_.RdpListen -ne $true })
+    if ($rdpDead.Count -gt 0) { Write-Host ("RDP ligado mas sem escuta na porta ({0}): {1}" -f $rdpDead.Count, (($rdpDead | ForEach-Object { "$($_.Hostname):$($_.RdpPort)" }) -join ', ')) }
     Show-Pending
     return
 }
