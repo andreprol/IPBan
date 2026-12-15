@@ -582,7 +582,8 @@ function Invoke-Uninstall {
     $svcIpBanExe = Get-ServiceExePath $IpBanService
     if ($svcIpBanExe) { $ipbanDirs += (Split-Path $svcIpBanExe) }
     $exePaths += (Join-Path $IpBanDir $IpBanExeName)
-    $compDirs = if ($CompanionDir) { @($CompanionDir) } else { @((Join-Path $IpBanDir "CompanionAgent"), $DefaultCompanionDir) }
+    # @(...) por fora: um "if" devolve array de 1 item como string solta, e $x[-1] vira a ultima LETRA
+    $compDirs = @(if ($CompanionDir) { $CompanionDir } else { (Join-Path $IpBanDir "CompanionAgent"), $DefaultCompanionDir })
     foreach ($d in $compDirs) { $exePaths += (Join-Path $d $CompanionExeName) }
 
     # Companion primeiro, IPBan depois; IPBan TEM que estar parado antes de tirar as
@@ -684,7 +685,8 @@ try {
     if ($companionExe) { $state.CompanionWasLoose = -not (Get-Service $CompanionService -ErrorAction SilentlyContinue) }
     if (-not $companionExe) { $companionExe = Get-ServiceExePath $CompanionService }
     if (-not $companionExe) {
-        $cands = if ($CompanionDir) { @($CompanionDir) } else { @((Join-Path $IpBanDir "CompanionAgent"), $DefaultCompanionDir) }
+        # @(...) por fora: sem isso $cands[-1] era a ultima letra do caminho ("n" de "...\companion")
+        $cands = @(if ($CompanionDir) { $CompanionDir } else { (Join-Path $IpBanDir "CompanionAgent"), $DefaultCompanionDir })
         foreach ($d in $cands) {
             $cand = Join-Path $d $CompanionExeName
             if (Test-Path $cand) { $companionExe = $cand; break }

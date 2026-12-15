@@ -709,7 +709,7 @@ $r = [ordered]@{ companion = $null; token = $false; taskRunning = $false }
 $exe = (Get-CimInstance Win32_Process -Filter "Name='CompanionAgent.exe'" | Where-Object { $_.ExecutablePath } | Select-Object -First 1).ExecutablePath
 if (-not $exe) { $svc = Get-CimInstance Win32_Service -Filter "Name='IPBanCompanion'"; if ($svc) { $exe = $svc.PathName -replace '^"([^"]+)".*$', '$1' } }
 # Mesma ordem do instalador: -CompanionDir (so ele) ou os dois caminhos padrao
-$cands = if ('__COMPANION_DIR__') { @('__COMPANION_DIR__') } else { @("C:\IPBan\CompanionAgent", "C:\CompanionAgent") }
+$cands = @(if ('__COMPANION_DIR__') { '__COMPANION_DIR__' } else { "C:\IPBan\CompanionAgent", "C:\CompanionAgent" })
 if (-not $exe) { foreach ($d in $cands) { if (Test-Path (Join-Path $d "CompanionAgent.exe")) { $exe = Join-Path $d "CompanionAgent.exe"; break } } }
 if ($exe) {
     $r.companion = $exe

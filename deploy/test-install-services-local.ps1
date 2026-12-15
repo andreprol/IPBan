@@ -123,6 +123,7 @@ $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 function Get-OwnerSid([string]$p) { return (Get-Acl -LiteralPath $p).GetOwner([Security.Principal.SecurityIdentifier]).Value }
 # Arquivo com token: heranca cortada e so SYSTEM/Administradores no DACL
 function Test-SecretAcl([string]$p) {
+    if (-not $p -or -not (Test-Path -LiteralPath $p)) { return $false }
     $acl = Get-Acl -LiteralPath $p
     $sids = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value })
     return [bool]($acl.AreAccessRulesProtected -and $sids.Count -gt 0 -and @($sids | Where-Object { $_ -notin @("S-1-5-18", $adminSid) }).Count -eq 0)
