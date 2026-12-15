@@ -25,7 +25,8 @@
 
     Acoes:
       Inventory  so leitura: firewall (perfis ligados), disco livre C:, RAM, Windows,
-                 IPBan/RDPGuard presentes, porta 3389 escutando. Grava
+                 IPBan/RDPGuard presentes, porta 3389 escutando, firewall de terceiro
+                 (SecurityCenter2, ex.: Kaspersky). Grava
                  deploy\inventory-<data>.csv (gitignored) e lista quem NAO esta apto.
       Install    por maquina: (1) sonda se o Companion ja tem token; (2) sem token
                  (ou -Reenroll): cadastra no central (POST /api/sites/<key>/machines,
@@ -490,6 +491,21 @@ try {
     return
 }
 
+# Firewall de terceiro (Central de Seguranca do Windows). Trecho UNICO, colado nos scripts
+# remotos do FirewallOn e do Inventory (__FW3P__) para os dois decidirem igual.
+# Filtro ancorado: so o firewall nativo sai; "Kaspersky Endpoint Security for Windows" fica.
+# Estado [on|off] = nibble do firewall em productState (0x..1...). Falha na consulta (ex.:
+# Windows Server sem SecurityCenter2, WMI quebrado) vira $fw3pErr, nunca "nao tem".
+$Fw3pSnippet = @'
+$fw3p = @(); $fw3pErr = $null
+try {
+    $fw3p = @(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName FirewallProduct -OperationTimeoutSec 5 -ErrorAction Stop |
+        Where-Object { "$($_.displayName)" -notmatch '^(Windows|Microsoft)( Defender)? Firewall$' } |
+        ForEach-Object { "{0}[{1}]" -f $_.displayName, $(if ((([int64]$_.productState -shr 12) -band 0xF) -eq 1) { "on" } else { "off" }) } |
+        Select-Object -Unique)
+} catch { $fw3pErr = "$($_.Exception.Message)".Trim() }
+'@
+
 # --- FirewallOn / FirewallRollback -----------------------------------------
 if ($Action -in @("FirewallOn", "FirewallRollback")) {
     $fwOn = @'
@@ -511,8 +527,10 @@ try {
     if ($blockOut.Count -gt 0) { throw "saida padrao Block em $($blockOut -join ','): ligar cortaria o agent; nada alterado" }
     $outRules = @(Get-NetFirewallRule -Direction Outbound -Action Block -Enabled True -PolicyStore ActiveStore -ErrorAction SilentlyContinue)
     if ($outRules.Count -gt 0) { throw "$($outRules.Count) regra(s) de SAIDA Block ativas ($((@($outRules | Select-Object -First 3 | ForEach-Object { $_.DisplayName })) -join '; ')): passariam a valer; nada alterado" }
-    $tp = @(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName FirewallProduct -ErrorAction SilentlyContinue | Where-Object { $_.displayName -notmatch "Windows" } | ForEach-Object { $_.displayName })
-    if ($tp.Count -gt 0) { throw "firewall de terceiro ativo ($($tp -join '; ')): nao ligar o do Windows junto; nada alterado" }
+__FW3P__
+    if ($fw3pErr) { throw "nao consegui checar firewall de terceiro ($fw3pErr); nada alterado" }
+    # Qualquer produto registrado aborta, ligado ou nao (lado seguro; o estado so informa)
+    if ($fw3p.Count -gt 0) { throw "firewall de terceiro ($($fw3p -join '; ')): nao ligar o do Windows junto; nada alterado" }
     # Estado original: so na 1a vez, escrita atomica, pasta so SYSTEM+Administradores
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
     & icacls.exe $dir /inheritance:r /grant "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
@@ -589,7 +607,7 @@ try {
 '@
     $nets = ($FwInternal | ForEach-Object { '"' + $_ + '"' }) -join ","
     $agentHost = ([Uri]$ServidorURL).Host
-    $remote = $(if ($Action -eq "FirewallOn") { $fwOn } else { $fwBack }).Replace("__RULE__", $FwRuleName).Replace("__NETS__", $nets).Replace("__HOST__", $agentHost)
+    $remote = $(if ($Action -eq "FirewallOn") { $fwOn } else { $fwBack }).Replace("__FW3P__", $Fw3pSnippet).Replace("__RULE__", $FwRuleName).Replace("__NETS__", $nets).Replace("__HOST__", $agentHost)
     $res = Invoke-RemoteMany $targets $remote $Throttle
     function Format-Fw($h) {
         if (-not $h) { return "?" }
@@ -799,6 +817,8 @@ $r = [ordered]@{}
 $fw = $null
 try { $fw = @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop) } catch { $fw = @(Get-NetFirewallProfile) }
 foreach ($p in $fw) { $r["fw" + $p.Name] = ("$($p.Enabled)" -eq "True") }
+__FW3P__
+$r.fw3p = if ($fw3pErr) { "erro: $fw3pErr" } elseif ($fw3p.Count) { $fw3p -join "; " } else { "nao" }
 $c = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
 if ($c) { $r.freeGB = [math]::Round($c.FreeSpace / 1GB, 2) }
 $cs = Get-CimInstance Win32_ComputerSystem
@@ -822,7 +842,7 @@ $r.rdpguard = if ($rg) { $rg -join "+" } else { "nao" }
 $r.rdp3389 = (@(Get-NetTCPConnection -State Listen -LocalPort 3389).Count -gt 0)
 "INV " + ($r | ConvertTo-Json -Compress)
 '@
-    $res = Invoke-RemoteMany $targets $inv $Throttle
+    $res = Invoke-RemoteMany $targets $inv.Replace("__FW3P__", $Fw3pSnippet) $Throttle
     $rows = New-Object System.Collections.ArrayList
     foreach ($t in $targets) {
         $r = $res[$t.Id]
@@ -834,12 +854,15 @@ $r.rdp3389 = (@(Get-NetTCPConnection -State Listen -LocalPort 3389).Count -gt 0)
         } else {
             $off = @(foreach ($p in "Domain", "Private", "Public") { if ($j."fw$p" -ne $true) { $p } })
             if ($off.Count -gt 0) { $why += "firewall desligado: $($off -join ',')" }
+            if (-not $j.fw3p) { $why += "firewall de terceiro: sem dado (agent antigo?)" }
+            elseif ("$($j.fw3p)" -like "erro:*") { $why += "firewall de terceiro: nao verificado ($($j.fw3p))" }
+            elseif ($j.fw3p -ne "nao") { $why += "firewall de terceiro: $($j.fw3p) (FirewallOn recusa)" }
             if ($null -eq $j.freeGB -or [double]$j.freeGB -lt 1) { $why += "disco C: < 1 GB" }
         }
         [void]$rows.Add([pscustomobject]@{
             Hostname = $t.Hostname; Location = $t.Location; StoreKey = $t.StoreKey; Id = $t.Id; Status = $t.Status
             Respondeu = [bool]$j
-            FwDomain = $j.fwDomain; FwPrivate = $j.fwPrivate; FwPublic = $j.fwPublic
+            FwDomain = $j.fwDomain; FwPrivate = $j.fwPrivate; FwPublic = $j.fwPublic; FwTerceiro = $j.fw3p
             FreeGB_C = $j.freeGB; RamGB = $j.ramGB; Windows = $j.windows
             IPBan = $j.ipban; Companion = $j.companion; RDPGuard = $j.rdpguard; Rdp3389 = $j.rdp3389
             Apto = $(if ($j -and $why.Count -eq 0) { "sim" } elseif ($j) { "NAO" } else { "sem dados" })
@@ -850,19 +873,26 @@ $r.rdp3389 = (@(Get-NetTCPConnection -State Listen -LocalPort 3389).Count -gt 0)
         if ($rows | Where-Object { $_.Id -eq $p.M.Id }) { continue }
         [void]$rows.Add([pscustomobject]@{
             Hostname = $p.M.Hostname; Location = $p.M.Location; StoreKey = $p.M.StoreKey; Id = $p.M.Id; Status = $p.M.Status
-            Respondeu = $false; FwDomain = $null; FwPrivate = $null; FwPublic = $null; FreeGB_C = $null; RamGB = $null; Windows = $null
+            Respondeu = $false; FwDomain = $null; FwPrivate = $null; FwPublic = $null; FwTerceiro = $null; FreeGB_C = $null; RamGB = $null; Windows = $null
             IPBan = $null; Companion = $null; RDPGuard = $null; Rdp3389 = $null; Apto = "pendente"; Motivo = $p.Why
         })
     }
     $csv = Join-Path $PSScriptRoot ("inventory-{0}.csv" -f (Get-Date -Format "yyyyMMdd-HHmmss"))
     $rows | Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding UTF8
     Write-Section "Inventario: $csv"
-    $rows | Where-Object { $_.Respondeu } | Format-Table Hostname, StoreKey, FwDomain, FwPrivate, FwPublic, FreeGB_C, RamGB, IPBan, RDPGuard, Rdp3389, Apto -AutoSize | Out-String -Width 250 | Write-Host
+    $rows | Where-Object { $_.Respondeu } | Format-Table Hostname, StoreKey, FwDomain, FwPrivate, FwPublic, FwTerceiro, FreeGB_C, RamGB, IPBan, RDPGuard, Rdp3389, Apto -AutoSize | Out-String -Width 280 | Write-Host
     $bad = @($rows | Where-Object { $_.Apto -eq "NAO" })
     Write-Section "NAO aptos ($($bad.Count))"
     $bad | ForEach-Object { Write-Host ("  - {0} ({1}): {2}" -f $_.Hostname, $_.StoreKey, $_.Motivo) -ForegroundColor Red }
     $rg = @($rows | Where-Object { $_.RDPGuard -and $_.RDPGuard -ne "nao" })
     if ($rg.Count -gt 0) { Write-Host "com RDPGuard (avaliar conflito antes de instalar): $(($rg | ForEach-Object { $_.Hostname }) -join ', ')" -ForegroundColor Yellow }
+    $f3 = @($rows | Where-Object { $_.Respondeu -and $_.FwTerceiro -ne "nao" })
+    if ($f3.Count -gt 0) {
+        Write-Host "firewall de terceiro registrado ou nao verificado ($($f3.Count)) -- FirewallOn recusa; com [on] o IPBan (regras do Windows) tende a nao ter efeito:" -ForegroundColor Yellow
+        $f3 | Group-Object FwTerceiro | ForEach-Object { Write-Host ("  {0} ({1}): {2}" -f $_.Name, $_.Count, (($_.Group | ForEach-Object { $_.Hostname }) -join ', ')) -ForegroundColor Yellow }
+    }
+    $rdp = @($rows | Where-Object { $_.Rdp3389 -eq $true })
+    Write-Host ("RDP escutando na porta 3389 (RDP em outra porta nao entra aqui) ({0}): {1}" -f $rdp.Count, (($rdp | ForEach-Object { "$($_.Hostname)[$($_.Apto)]" }) -join ', '))
     Show-Pending
     return
 }
