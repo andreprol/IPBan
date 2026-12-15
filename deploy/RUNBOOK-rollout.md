@@ -89,7 +89,10 @@ maquina perder saida TCP para o servidor do Delirio:443. Estado original em
      VPN_METRO (hub Metropolitano 201.76.172.74) com 10 Phase 2, todas 192.168.x/24 (0, 10, 12,
      13, 14, 15, 16, 18, 20, 22 <-> 17); OpenVPN Remote Access tunel 10.0.8.0/24; sem OpenVPN
      client, sem WireGuard. Tudo dentro de RFC1918 -> a regra IPBanSaaS-RedeInterna-Entrada cobre.
-     Nao conferido: o pfSense do proprio Metropolitano (tuneis loja<->loja la dentro).
+     pfSense do Metropolitano (route14, hub) tambem conferido 15/12: IPsec so com redes
+     192.168.x/24 das lojas <-> 14 (Metro) e 17 (EC), mais 10.0.0.0/24 <-> 14 via 4.203.82.226
+     (Azure); sem OpenVPN server/client, sem WireGuard. Tudo RFC1918. Lojas nao falam direto
+     entre si: so com Metro (14) e EC (17).
 10b. Piloto: `.\dispatch-install-services.ps1 -Hostname "^DP-ESC$" -Action FirewallOn`
      Esperado `Result OK`, `Depois Dom=on Pri=on Pub=on`. Conferir na maquina: compartilhamento,
      impressora, sistemas usados.
