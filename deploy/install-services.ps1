@@ -245,6 +245,18 @@ function Remove-PrefixedFirewallRules {
     if ($left -gt 0) { throw "sobraram $left regras de firewall $FirewallRulePrefix*" }
 }
 
+# icacls com stderr capturado como texto. No PS 5.1, "2>&1" com
+# ErrorActionPreference=Stop transforma QUALQUER linha de stderr (ex.: "Acesso
+# negado" num item com /C) em erro terminante -- o chamador decide pelo exit code
+# e pelo estado real, nao pelo stderr. $LASTEXITCODE fica valendo apos a chamada.
+function Invoke-Icacls {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try { $o = & icacls.exe @args 2>&1 | ForEach-Object { "$_" } }
+    finally { $ErrorActionPreference = $prev }
+    return ($o -join " | ")
+}
+
 # Servico roda como SYSTEM: pasta de binarios so pode ser gravavel por SYSTEM e
 # Administradores. Raiz de C:\ herda "Authenticated Users: Modify" -- sem isso,
 # qualquer usuario da loja trocaria o exe e viraria SYSTEM. SIDs pra independer
@@ -254,13 +266,27 @@ function Remove-PrefixedFirewallRules {
 # tem WRITE_DAC implicito, entao quem criou a pasta (ex.: usuario da loja criando
 # C:\IPBan antes da instalacao) poderia devolver a escrita pra si mesmo. Entradas
 # explicitas de outros SIDs na pasta (que /grant:r nao toca) sao removidas.
+#
+# /C faz o icacls sair com 0 mesmo quando TODOS os objetos falham: o resultado e
+# conferido lendo o dono de verdade. Pasta com outro dono = falha; itens dentro
+# sao melhor-esforco (contados e logados).
 function Protect-Dir([string]$dir) {
-    $out = & icacls.exe $dir /setowner "*S-1-5-32-544" /T /C /Q 2>&1
+    $out = Invoke-Icacls $dir /setowner "*S-1-5-32-544" /T /C /Q
     if ($LASTEXITCODE -ne 0) { throw "icacls /setowner em $dir falhou ($LASTEXITCODE): $out" }
-    $out = & icacls.exe $dir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" 2>&1
+    $owner = Get-OwnerSid $dir
+    if ($owner -ne "S-1-5-32-544") { throw "dono de $dir continua $owner depois do icacls /setowner (precisa ser Administradores): $out" }
+    $notAdmin = @(Get-ChildItem -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue |
+        Where-Object { (Get-OwnerSid $_.FullName) -ne "S-1-5-32-544" }).Count
+    if ($notAdmin -gt 0) { Write-Log "AVISO: $notAdmin itens dentro de $dir continuam com outro dono (icacls /setowner /C)" }
+    $out = Invoke-Icacls $dir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"
     if ($LASTEXITCODE -ne 0) { throw "icacls em $dir falhou ($LASTEXITCODE): $out" }
     Remove-ForeignAces $dir @("S-1-5-18", "S-1-5-32-544", "S-1-5-32-545")
     Write-Log "ACL endurecida em $dir (dono: Admins; SYSTEM/Admins: total, Usuarios: leitura)"
+}
+
+# SID do dono; $null se nem der pra ler a ACL.
+function Get-OwnerSid([string]$path) {
+    try { return (Get-Acl -LiteralPath $path).GetOwner([Security.Principal.SecurityIdentifier]).Value } catch { return $null }
 }
 
 # Remove do DACL explicito qualquer SID fora da lista (allow ou deny).
@@ -269,7 +295,7 @@ function Remove-ForeignAces([string]$path, [string[]]$allowedSids) {
     $foreign = @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) |
         ForEach-Object { $_.IdentityReference.Value } | Where-Object { $allowedSids -notcontains $_ } | Select-Object -Unique)
     foreach ($sid in $foreign) {
-        $out = & icacls.exe $path /remove "*$sid" 2>&1
+        $out = Invoke-Icacls $path /remove "*$sid"
         if ($LASTEXITCODE -ne 0) { throw "icacls /remove $sid em $path falhou ($LASTEXITCODE): $out" }
         Write-Log "ACL: entrada explicita de $sid removida de $path"
     }
@@ -278,7 +304,7 @@ function Remove-ForeignAces([string]$path, [string[]]$allowedSids) {
 # Arquivo com segredo (appsettings.json com o token da maquina): sem heranca,
 # so SYSTEM e Administradores. Usuarios da loja nao leem.
 function Protect-SecretFile([string]$path) {
-    $out = & icacls.exe $path /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" 2>&1
+    $out = Invoke-Icacls $path /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F"
     if ($LASTEXITCODE -ne 0) { throw "icacls em $path falhou ($LASTEXITCODE): $out" }
     Remove-ForeignAces $path @("S-1-5-18", "S-1-5-32-544")
 }
@@ -290,13 +316,16 @@ function Get-ForeignItems([string]$dir) {
     $own = @()
     if ($LogPath) { $own += [IO.Path]::GetFullPath($LogPath) }
     if ($PSCommandPath) { $own += [IO.Path]::GetFullPath($PSCommandPath) }
-    return @(Get-ChildItem -LiteralPath $dir -Force | Where-Object { $own -notcontains $_.FullName })
+    # um "log" que e link nao e nosso (escrita como SYSTEM iria parar no alvo)
+    return @(Get-ChildItem -LiteralPath $dir -Force | Where-Object {
+        ($own -notcontains $_.FullName) -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) })
 }
 
 # Instalacao do zero numa pasta que ja existe com conteudo que nao e nosso (ou que
 # e um junction/symlink): conteudo de origem desconhecida nao vira binario SYSTEM.
 # Move a pasta inteira pro lado e recomeca numa vazia. O log, se estava la, e
-# COPIADO de volta (arquivo novo, herda a ACL da pasta nova).
+# COPIADO de volta (arquivo novo, herda a ACL da pasta nova) -- nunca se a pasta
+# era link ou o log e link (copiaria conteudo de um alvo arbitrario).
 function Move-AsideIfForeign([string]$dir) {
     if (-not (Test-Path -LiteralPath $dir)) { return $null }
     $isLink = [bool]((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)
@@ -308,7 +337,8 @@ function Move-AsideIfForeign([string]$dir) {
     New-Item -ItemType Directory -Path $dir | Out-Null
     $logFull = [IO.Path]::GetFullPath($LogPath)
     $oldLog = Join-Path $aside (Split-Path $logFull -Leaf)
-    if ((Split-Path $logFull) -eq [IO.Path]::GetFullPath($dir).TrimEnd('\') -and (Test-Path -LiteralPath $oldLog)) {
+    if (-not $isLink -and (Split-Path $logFull) -eq [IO.Path]::GetFullPath($dir).TrimEnd('\') -and (Test-Path -LiteralPath $oldLog) -and
+        -not ((Get-Item -LiteralPath $oldLog -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         Copy-Item -LiteralPath $oldLog -Destination $logFull
     }
     Write-Log "pasta pre-existente $dir (link=$isLink, $($foreign.Count) itens de origem desconhecida) movida pra $aside; instalando numa pasta vazia"
@@ -526,11 +556,31 @@ function Set-IpBanOverride([string]$dir) {
     return $true
 }
 
+# Do zero = nada do IPBan rodando E (sem servico e sem exe, OU marcador presente).
+# O marcador vence o servico registrado: depois de um Uninstall o "sc delete" pode
+# voltar 1072 (servico ainda listado ate o ultimo handle fechar) e os arquivos
+# ficam no disco -- sem isso, uma reinstalacao que falhe relancaria um IPBan solto
+# numa maquina que estava sem IPBan.
+function Test-IpBanFresh([bool]$running, [bool]$svcExisted, [bool]$exeExists, [bool]$markerExists) {
+    if ($running) { return $false }
+    if ($markerExists) { return $true }
+    return (-not $svcExisted) -and (-not $exeExists)
+}
+
+function Set-FreshMarker([string]$dir) {
+    if (-not $dir -or -not (Test-Path -LiteralPath $dir)) { return }
+    Set-Content -LiteralPath (Join-Path $dir $FreshMarkerName) -Value (Get-Date -Format o) -Encoding ASCII
+    Write-Log "marcador $FreshMarkerName gravado em $dir (proxima instalacao trata como do zero)"
+}
+
 function Invoke-Uninstall {
     $errs = @()
     # Exes conhecidos ANTES de apagar os servicos (o caminho vem do registro deles)
     $exePaths = @()
     foreach ($n in @($CompanionService, $IpBanService)) { $p = Get-ServiceExePath $n; if ($p) { $exePaths += $p } }
+    $ipbanDirs = @($IpBanDir)
+    $svcIpBanExe = Get-ServiceExePath $IpBanService
+    if ($svcIpBanExe) { $ipbanDirs += (Split-Path $svcIpBanExe) }
     $exePaths += (Join-Path $IpBanDir $IpBanExeName)
     $compDirs = if ($CompanionDir) { @($CompanionDir) } else { @((Join-Path $IpBanDir "CompanionAgent"), $DefaultCompanionDir) }
     foreach ($d in $compDirs) { $exePaths += (Join-Path $d $CompanionExeName) }
@@ -553,6 +603,9 @@ function Invoke-Uninstall {
     $other = Get-RunningExePath $IpBanExeName
     if ($other) { $errs += "IPBan ainda rodando fora das pastas conhecidas ($other) -- recriaria as regras" }
     try { Remove-PrefixedFirewallRules } catch { $errs += $_.Exception.Message }
+    foreach ($d in ($ipbanDirs | Select-Object -Unique)) {
+        try { Set-FreshMarker $d } catch { $errs += "marcador em ${d}: $($_.Exception.Message)" }
+    }
 
     if ($errs.Count -gt 0) { Write-Log "RESULT: FAIL $($errs -join '; ')"; return 1 }
     Write-Log "RESULT: OK uninstalled"
@@ -621,10 +674,9 @@ try {
     $ipbanDirReal = Split-Path $ipbanExe
     $freshMarker = Join-Path $ipbanDirReal $FreshMarkerName
     $ipbanExeExisted = Test-Path $ipbanExe
-    # Do zero = nada do IPBan rodando nem registrado, e exe ausente (ou sobra de
-    # uma instalacao do zero que falhou, marcada por $FreshMarkerName).
-    $state.IpBanFresh = (-not $ipbanRunning) -and (-not $ipbanSvcExisted) -and
-        ((-not (Test-Path $ipbanExe)) -or (Test-Path $freshMarker))
+    # Do zero: ver Test-IpBanFresh (marcador = sobra de instalacao do zero que
+    # falhou, ou de um Uninstall).
+    $state.IpBanFresh = Test-IpBanFresh $ipbanRunning $ipbanSvcExisted $ipbanExeExisted (Test-Path $freshMarker)
     $fetchIpBan = $state.IpBanFresh -and [bool]$ipbanPkg
     if (-not (Test-Path $ipbanExe) -and -not $fetchIpBan) { throw "IPBan nao encontrado em $ipbanExe" }
 
@@ -657,6 +709,7 @@ try {
     }
 
     Write-Log "IPBan: $ipbanExe (solto=$($state.IpBanWasLoose), do zero=$($state.IpBanFresh))"
+    if ($ipbanPkg -and -not $fetchIpBan) { Write-Log "pacote do IPBan (-IpBanZipUrlFile) ignorado: IPBan ja instalado em $ipbanExe" }
     Write-Log "Companion: $companionExe (solto=$($state.CompanionWasLoose), do zero=$($state.CompanionFresh))"
 
     # 2. ACL antes de qualquer binario ser trocado, extraido ou registrado como servico.
@@ -796,7 +849,8 @@ catch {
             # Do zero: a maquina nao tinha IPBan e continua sem (nem servico, nem
             # regra de firewall solta). Arquivos ficam no disco pra diagnostico.
             # Cada passo isolado; regras so depois do IPBan parado (senao ele recria).
-            try { if ($state.IpBanServiceCreated) { [void](Remove-ServiceSafe $IpBanService) } } catch { Write-Log "rollback: $($_.Exception.Message)" }
+            # qualquer servico IPBan aqui e desta instalacao ou sobra de Uninstall (1072)
+            try { if ($state.IpBanServiceCreated -or (Get-Service $IpBanService -ErrorAction SilentlyContinue)) { [void](Remove-ServiceSafe $IpBanService) } } catch { Write-Log "rollback: $($_.Exception.Message)" }
             try { if ($ipbanExe -and (Test-Path $ipbanExe)) { Stop-LooseProcess $ipbanExe } } catch { Write-Log "rollback: $($_.Exception.Message)" }
             if ($state.IpBanStarted) { Remove-PrefixedFirewallRules }
             Write-Log "rollback: instalacao do zero desfeita (servico e regras $FirewallRulePrefix* removidos, arquivos mantidos)"

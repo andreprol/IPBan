@@ -22,6 +22,7 @@
       E2. reinstalacao: override editado preservando Blacklist/Whitelist, token novo
       F. override ilegivel -> nao sobrescreve, RESULT: OK com aviso
       H. Uninstall: servicos e regras IPBanTest_* removidos, pastas mantidas, idempotente
+      H2. Install quebrado depois do Uninstall -> do zero: sem IPBan solto, sem regra
       G. do zero com IPBan quebrado  -> nada fica (servico, regra, processo), arquivos ficam
       G2. do zero com Companion quebrado -> IPBan saudavel removido tambem
       I. EnrollFile invalido -> FAIL antes de tudo, arquivo apagado, nada no log
@@ -360,6 +361,7 @@ try {
     Check "E2: token novo aplicado" ((Get-FreshSettings).ApiToken -eq $tokB)
     Check "E2: EnrollFile apagado / token fora do log" (-not (Test-Path $a.EnrollFile) -and -not (Test-LogHas $tokB))
     Check "E2: IPBan nao reextraido (ja instalado)" ((Get-LogCount "pacote do IPBan extraido") -eq 1)
+    Check "E2: log avisa que o pacote do IPBan foi ignorado" (Test-LogHas "pacote do IPBan (-IpBanZipUrlFile) ignorado")
     Check "E2: Companion atualizado com backup" ([bool](Get-ChildItem $freshIpBan -Directory -Filter "_backup-companion-*"))
     Check "E2: servicos rodando" ((Test-SvcRunning "IPBanTest") -and (Test-SvcRunning "IPBanCompanionTest"))
     Check "E2: appsettings.json reescrito continua so SYSTEM/Admins" (Test-SecretAcl "$freshComp\appsettings.json")
@@ -390,9 +392,24 @@ try {
     Check "H: pastas e log mantidos" ((Test-Path "$freshIpBan\DigitalRuby.IPBan.exe") -and (Test-Path "$freshComp\appsettings.json") -and (Test-Path "$root\install-services.log"))
     Check "H: nenhum processo de teste rodando" ((Get-TestProcs).Count -eq 0)
     Check "H: EnrollFile apagado tambem no Uninstall" (-not (Test-Path $u.EnrollFile))
+    Check "H: marcador de 'do zero' gravado na pasta do IPBan" (Test-Path $freshMarker)
     $u.Remove("EnrollFile")
     $rc = Invoke-Installer51 $u
     Check "H: 2o Uninstall (nada instalado) OK" ($rc -eq 0 -and (Get-LastResult) -match "RESULT: OK uninstalled")
+
+    # ---------------- H2. Install quebrado depois do Uninstall ----------------
+    # Arquivos ficaram, sem servico, nada rodando: tem que ser tratado como do zero
+    # (rollback NAO relanca IPBan solto e tira as regras).
+    Write-Host "`n== H2. Install quebrado depois do Uninstall ==" -ForegroundColor Cyan
+    Write-TestSettings $freshIpBan "token-fake-ipban" $true
+    New-DummyRule "IPBanTest_Block_0"
+    $logLinesBefore = @(Get-Content "$root\install-services.log").Count
+    $a = $freshArgs.Clone(); $a.StabilitySeconds = 5
+    $rc = Invoke-Installer51 $a
+    $h2Log = (Get-Content "$root\install-services.log" | Select-Object -Skip $logLinesBefore) -join "`n"
+    Check "H2: saiu com 1 / RESULT: FAIL, tratado como do zero" ($rc -eq 1 -and (Get-LastResult) -match "RESULT: FAIL" -and $h2Log -match "do zero=True")
+    Check "H2: nenhum processo de teste (IPBan nao relancado solto)" ((Get-TestProcs).Count -eq 0 -and $h2Log -notmatch "processo solto relancado")
+    Check "H2: nenhum servico e nenhuma regra IPBanTest_*" (-not (Get-Service "IPBanTest", "IPBanCompanionTest" -ErrorAction SilentlyContinue) -and (Get-TestRules).Count -eq 0)
 
     # ---------------- G. do zero, IPBan quebra ----------------
     Write-Host "`n== G. do zero com IPBan quebrado ==" -ForegroundColor Cyan
