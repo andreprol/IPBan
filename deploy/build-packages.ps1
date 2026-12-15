@@ -4,9 +4,12 @@
 # The packages never contain ipban.override.config or a machine token.
 
 $ErrorActionPreference = 'Stop'
+# Restore the operator's working folder on every exit (the build runs from the repo root).
+$script:startDir = (Get-Location).Path
 
 function Fail([string]$msg) {
     Write-Host "ERRO: $msg" -ForegroundColor Red
+    Set-Location -LiteralPath $script:startDir
     exit 1
 }
 
@@ -148,6 +151,7 @@ try {
         Write-Host ("{0}  size={1}  sha256={2}" -f (Split-Path -Leaf $z), $size, $h)
     }
     Write-Host 'OK'
+    Set-Location -LiteralPath $script:startDir
     exit 0
 } catch {
     Fail $_.Exception.Message
