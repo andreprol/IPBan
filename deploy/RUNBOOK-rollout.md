@@ -120,6 +120,43 @@ alcanca a maquina. Cruzamento do NAT dos 10 pfSense com `inventory-20261215-1225
 - Publicados sem agent do Delirio (fora do alcance do dispatcher): EC .197 .198 .199 .202 .207
   .212 .236-.239 .244 (CONSOLIDADO, 3389) .245 .249 .254; Gavea .232 .254.
 
+## D4. Caminho atual: um comando por lote (`-Action Rollout`, 15/12/2026)
+
+Substitui na pratica as secoes D2, E, F e G para as maquinas fora de TERM/BOH. O Rollout chama
+este mesmo script por etapa, com a mesma selecao (`-All`/`-Location`/`-Hostname`;
+`-ExcludeHostname` vale para todas as etapas):
+
+1. Inventory (so leitura) -> `deploy\inventory-rollout-<data>-<pid>.csv`.
+2. KasperskyWscClean onde ha FirewallProduct orfao do Kaspersky na Central de Seguranca
+   (so o registro de firewall cujo exe sumiu; AntiVirusProduct fica).
+3a. FirewallOn so nas maquinas do EC com RDP publicado (`ec.delirio.com.br:<porta>`): testa a porta
+    deste PC antes (3 tentativas) e depois; se parar, FirewallRollback na hora e reteste.
+    Fica FORA do firewall (resumo "RDP nao verificavel"): sem resposta antes, porta invalida,
+    3389, porta repetida na loja, estado do RDP desconhecido, ou este PC na LAN da loja.
+3b. FirewallOn nas demais com perfil desligado.
+4. Install `-SkipInstalled` (pula quem ja tem token + servicos rodando + mesmo central). Fora:
+   RDPGuard e disco C: < 1 GB. Sem limite de lote (Andre autorizou instalacao em 2o plano).
+
+Comando (PowerShell comum, PC do Andre, pasta `F:\RichClub\ipban-saas\deploy`):
+`.\dispatch-install-services.ps1 -All -Action Rollout -ExcludeHostname 'BOH|^TERM'`
+Uma loja so: trocar `-All` por `-Location <loja>`. `-DryRun` mostra o plano sem mexer.
+Conferir depois (~5 min), gravando a saida:
+`Start-Transcript F:\Temp\status-frota.txt -Force` ;
+`.\dispatch-install-services.ps1 -All -Action Status -ExcludeHostname 'BOH|^TERM'` ; `Stop-Transcript`
+
+Resultado 15/12/2026:
+- Gavea 17:08 (piloto): 5 maquinas OK.
+- `-All` 17:13: 63/67 responderam, Kaspersky orfao limpo na GERENTERSUL, FirewallOn em 33, IPBan
+  disparado/conferido em 60. Status ~17:45: **59 OK** (servicos Running/Automatic, override
+  false/false, GlobalBlacklist ativa -- lojas 24 IPs, EC 2565 --, heartbeat e lista aplicada).
+- Pendentes: SERGIO (apta, instalacao nao disparou -- `-Hostname '^S.RGIO$' -Action Install`),
+  PNANDO-ESC (IPBan sem regras: firewall off, RDP nao verificavel; ja fora do EC --
+  `-Hostname '^PNANDO-ESC$' -Action FirewallOn`), offline Cozinha-ASS/RH-ESC/SECRETARIA-ESC/NUTRIGAV
+  (rodar o Rollout de novo), RDPGuard KIONE-ESC/PAM-ESC/WIN-RS6C9BGDIJ5 (troca a desenhar),
+  TERM/BOH (decisao do Aloha).
+- pfSense: ruleset das 10 lojas voltou a carregar 15/12 (Delirio 78ec8481 + correcao manual);
+  NAT de RDP apagado nas lojas e das maquinas extintas do EC. So o EC publica RDP agora.
+
 ## E. Bruno primeiro
 
 FEITO 15/12/2026 10:46: token mantido, override false/false imposto (antes estava ausente =
