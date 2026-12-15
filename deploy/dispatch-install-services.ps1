@@ -16,7 +16,11 @@
     Sempre excluidas: localidade que nao e uma das 10 lojas (Manutencao,
     Temporario, vazia...), mesmo se -Hostname bater. Loja comparada NORMALIZADA
     (trim, sem acento, minusculas). Offline -> lista "pendentes" no fim, sem erro.
-    -BohFirst poe hostnames com "BOH" primeiro; -Max N limita o lote (padrao 10).
+    -BohFirst poe hostnames com "BOH" primeiro; -Max N limita o lote.
+    Padrao de -Max: 3 em Install/Uninstall (cada maquina nova baixa ~76 MB de
+    uma vez pelo link da loja, que e o mesmo do caixa/POS -- lote pequeno, de
+    preferencia fora do horario); Inventory/Status/SetCentralUrl sem limite
+    (so leitura ou comando pequeno).
     Com -Location/-All o -Action e obrigatorio.
 
     Acoes:
@@ -34,7 +38,17 @@
                  registra uma tarefa SYSTEM one-shot que roda install-services.ps1.
                  O blob do token e apagado assim que a maquina confirma o download
                  (ou no fim da execucao, de qualquer jeito).
+                 Cadastro feito e disparo sem "OK tarefa" (ou cadastro/blob que
+                 falhou) -> maquina vai pros Pendentes com o motivo. Com -Reenroll
+                 o token antigo ja foi invalidado no central: rodar de novo COM
+                 -Reenroll (sem ele a sondagem ve token=true e nao entrega o novo).
       Status     com -Hostname: saida detalhada; em lote: 1 linha por maquina.
+                 Mostra os valores do override imposto (UseDefaultBannedIPAddressHandler,
+                 ProcessInternalIPAddresses) e marca ATENCAO se nao forem "false".
+                 Tambem le do central (GET /api/sites/<key>/blocklist, chave do
+                 tenant do Key Vault, nunca impressa) o ultimo heartbeat e se a
+                 lista foi aplicada, casando externalId == id do Delirio;
+                 heartbeat > 5 min = ATRASADO; ausente = "sem cadastro no central".
       Uninstall  dispara o instalador com -Action Uninstall (mesmo mecanismo).
       SetCentralUrl  troca CentralServerBaseUrl do Companion e reinicia o servico.
 
@@ -47,11 +61,11 @@
     ASCII puro de proposito: PowerShell 5.1 le .ps1 sem BOM como ANSI.
 
 .EXAMPLE
-    .\dispatch-install-services.ps1 -All -Action Inventory -Max 500
+    .\dispatch-install-services.ps1 -All -Action Inventory
 .EXAMPLE
     .\dispatch-install-services.ps1 -Hostname "^ASS-BOH$" -Action Install
 .EXAMPLE
-    .\dispatch-install-services.ps1 -Location "Gavea" -Action Status -Max 50
+    .\dispatch-install-services.ps1 -Location "Gavea" -Action Status
 .EXAMPLE
     .\dispatch-install-services.ps1 -Location tijuca -Action Install -BohFirst -Max 3 -DryRun
 .EXAMPLE
@@ -64,7 +78,9 @@ param(
     [Parameter(Mandatory, ParameterSetName = "All")][switch]$All,
     [ValidateSet("Inventory", "Install", "Status", "Uninstall", "SetCentralUrl")][string]$Action = "Install",
     [switch]$BohFirst,
-    [ValidateRange(1, 1000)][int]$Max = 10,
+    # Tamanho do lote. Padrao (sem -Max): 3 em Install/Uninstall (~76 MB por
+    # maquina nova no link da loja, dividido com o POS), sem limite nas demais.
+    [ValidateRange(1, 1000)][int]$Max,
     # Recadastra (gira o token) mesmo se o Companion ja tiver token funcionando
     [switch]$Reenroll,
     [switch]$DryRun,
@@ -133,6 +149,17 @@ if ($PSCmdlet.ParameterSetName -ne "Hostname" -and -not $PSBoundParameters.Conta
 }
 if ($MachinesJsonPath -and -not $DryRun) { throw "-MachinesJsonPath so vale com -DryRun (ids falsos nunca vao pra API)" }
 if ($Action -eq "SetCentralUrl" -and -not $CentralUrl) { throw "-CentralUrl obrigatorio com -Action SetCentralUrl" }
+# Lote: -Max explicito vale sempre; sem ele, 3 em Install/Uninstall (download
+# de ~76 MB por maquina no link da loja) e sem limite nas acoes leves.
+if ($PSBoundParameters.ContainsKey("Max")) { $batchMax = $Max }
+elseif ($Action -in @("Install", "Uninstall")) { $batchMax = 3 }
+else { $batchMax = [int]::MaxValue }
+# Barra final viraria \" na linha de comando da tarefa (-CompanionDir "C:\x\").
+if ($CompanionDir) {
+    # (checa antes: "C:" sem barra nao passaria no ValidatePattern do parametro)
+    if ($CompanionDir -match '^[A-Za-z]:\\+$') { throw "-CompanionDir nao pode ser a raiz do disco" }
+    $CompanionDir = $CompanionDir.TrimEnd('\')
+}
 $locationStore = $null
 if ($PSCmdlet.ParameterSetName -eq "Location") {
     $n = ConvertTo-NormName $Location
@@ -193,18 +220,19 @@ $pending = New-Object System.Collections.ArrayList
 foreach ($m in @($eligible | Where-Object { $_.Status -ne "online" } | Sort-Object $sortKeys)) {
     [void]$pending.Add([pscustomobject]@{ M = $m; Why = "status=$($m.Status)" })
 }
-$targets = @($online | Select-Object -First $Max)
-$overflow = @($online | Select-Object -Skip $Max)
+$targets = @($online | Select-Object -First $batchMax)
+$overflow = @($online | Select-Object -Skip $batchMax)
 
 Write-Section "Alvos: $($targets.Count) (acao $Action)"
 $targets | ForEach-Object { Write-Host ("  {0,-22} {1,-20} loja={2,-18} {3}" -f $_.Hostname, $_.Location, $_.StoreKey, $_.Id) }
 if ($overflow.Count -gt 0) {
-    Write-Host "fora do lote por -Max $Max ($($overflow.Count)): $(($overflow | ForEach-Object { $_.Hostname }) -join ', ')" -ForegroundColor Yellow
+    $why = if ($PSBoundParameters.ContainsKey("Max")) { "-Max $batchMax" } else { "padrao $batchMax em $Action; use -Max para mudar" }
+    Write-Host "fora do lote ($why) ($($overflow.Count)): $(($overflow | ForEach-Object { $_.Hostname }) -join ', ')" -ForegroundColor Yellow
 }
 
 function Show-Pending {
     if ($pending.Count -eq 0) { return }
-    Write-Section "Pendentes ($($pending.Count)) -- rodar de novo quando estiverem online/respondendo"
+    Write-Section "Pendentes ($($pending.Count)) -- rodar de novo conforme o motivo"
     $pending | ForEach-Object { Write-Host ("  - {0} ({1}) loja={2}: {3}" -f $_.M.Hostname, $_.M.Location, $_.M.StoreKey, $_.Why) -ForegroundColor Yellow }
 }
 
@@ -227,8 +255,12 @@ if ($DryRun) {
             Write-Host "  grava deploy\inventory-<data>.csv e lista quem NAO esta apto (firewall desligado, disco < 1 GB)"
         }
         "Status" {
-            if ($PSCmdlet.ParameterSetName -eq "Hostname") { Write-Host "  run_powershell: saida detalhada (log do instalador, processos, servicos, lista negra, regras)" }
-            else { Write-Host "  por alvo (ate $Throttle em paralelo): run_powershell -> 1 linha (RESULT, servicos, IPs na Blacklist, regras GlobalBlacklist)" }
+            if ($PSCmdlet.ParameterSetName -eq "Hostname") { Write-Host "  run_powershell: saida detalhada (log do instalador, processos, servicos, lista negra, override imposto, regras)" }
+            else { Write-Host "  por alvo (ate $Throttle em paralelo): run_powershell -> 1 linha (RESULT, servicos, IPs na Blacklist, override imposto, regras GlobalBlacklist)" }
+            $keys = @($targets | ForEach-Object { $_.StoreKey } | Sort-Object -Unique)
+            Write-Host "  1x: le a chave do tenant do Key Vault $KeyVault/$KeyVaultSecret (nunca impressa)"
+            Write-Host "  central: GET $CentralBaseUrl/api/sites/<key>/blocklist para $($keys.Count) loja(s): $($keys -join ', ')"
+            Write-Host "     por maquina: ultimo heartbeat (ATRASADO se > 5 min) e lista aplicada, casando externalId == id do Delirio"
         }
         "SetCentralUrl" { Write-Host "  por alvo: run_powershell -> CentralServerBaseUrl=$CentralUrl no appsettings do Companion + restart do servico" }
         "Uninstall" {
@@ -239,6 +271,7 @@ if ($DryRun) {
             Write-Host "  1x: le a chave do tenant do Key Vault $KeyVault/$KeyVaultSecret (so se algum alvo precisar de cadastro; nunca impressa)"
             Write-Host "  1x: sobe install-services.ps1, ipban-svc.zip e companionagent-svc.zip pro Blob $StorageAccount/$Container (SAS leitura 2h)"
             Write-Host "  sondagem (ate $Throttle em paralelo): Companion ja tem token? tarefa anterior rodando?"
+            if ($CompanionDir) { Write-Host "  -CompanionDir na maquina alvo: $CompanionDir" }
             foreach ($t in $targets) {
                 Write-Host ("  [{0}] loja={1}:" -f $t.Hostname, $t.StoreKey) -ForegroundColor White
                 $enrollWhy = if ($Reenroll) { "sempre (-Reenroll, gira o token)" } else { "so se a sondagem disser que nao ha token" }
@@ -246,6 +279,7 @@ if ($DryRun) {
                 Write-Host  "     b) token -> blob ipban-enroll-<guid>.json (SAS leitura 2h), nunca no comando"
                 Write-Host  "     c) run_powershell: pasta C:\Windows\Temp\ipban-install-<guid> (SYSTEM+Administradores, dono Administradores), baixa instalador + URLs dos zips + cadastro, confere SHA256, tarefa SYSTEM '$TaskName'"
                 Write-Host  "     d) apaga o blob do cadastro assim que a maquina confirma o download (ou no fim)"
+                Write-Host  "     e) cadastro/blob falhou ou disparo sem 'OK tarefa' -> Pendentes com o motivo"
             }
         }
     }
@@ -330,6 +364,62 @@ function Write-DecisionLog([string]$what) {
     Add-Content -Path (Join-Path $PSScriptRoot "..\.claude\decision.log") -Value $logLine
 }
 
+# Chave do tenant do Key Vault (so em variavel; nunca impressa nem gravada).
+function Get-TenantKey {
+    $k = az keyvault secret show --vault-name $KeyVault --name $KeyVaultSecret --query value -o tsv
+    if ($LASTEXITCODE -ne 0 -or -not $k) { throw "nao consegui ler $KeyVaultSecret do Key Vault $KeyVault (rode 'az login')" }
+    $k = "$k".Trim()
+    if ($k -notmatch '^ipbt_') { throw "valor de $KeyVaultSecret fora do formato esperado (ipbt_...)" }
+    return $k
+}
+
+# Visao do central por loja: GET /api/sites/<key>/blocklist. Devolve
+# @{ Err = "..." } se nao deu pra ler, ou @{ ByExt = @{ externalId -> maquina } }
+# por loja. Nunca lanca (Status continua sem a coluna do central).
+function Get-CentralView([string[]]$storeKeys) {
+    $view = @{}
+    $key = $null
+    try { $key = Get-TenantKey }
+    catch {
+        foreach ($sk in $storeKeys) { $view[$sk] = @{ Err = "central nao consultado: $($_.Exception.Message)" } }
+        return $view
+    }
+    try {
+        foreach ($sk in $storeKeys) {
+            try {
+                $b = Invoke-RestMethod -Method Get -Uri "$CentralBaseUrl/api/sites/$sk/blocklist" `
+                    -Headers @{ Authorization = "Bearer $key" } -TimeoutSec 20
+                $by = @{}
+                foreach ($cm in @($b.machines)) { if ($cm -and $cm.externalId) { $by[([string]$cm.externalId).ToLowerInvariant()] = $cm } }
+                $view[$sk] = @{ ByExt = $by }
+            } catch {
+                $code = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { "sem resposta" }
+                $view[$sk] = @{ Err = "central HTTP $code" }
+            }
+        }
+    } finally { $key = $null }
+    return $view
+}
+
+# Texto da coluna "Central" de uma maquina. ATRASADO: heartbeat > 5 min (ou nunca).
+function Format-CentralState($view, $m) {
+    $v = $view[$m.StoreKey]
+    if (-not $v) { return "central nao consultado" }
+    if ($v.Err) { return $v.Err }
+    $cm = $v.ByExt[$m.Id.ToLowerInvariant()]
+    if (-not $cm) { return "sem cadastro no central" }
+    $hb = $cm.lastHeartbeatAt
+    $ap = if ($cm.applied -eq $true) { "sim" } else { "nao" }
+    if (-not $hb) { return "heartbeat nunca ATRASADO | lista aplicada=$ap" }
+    # PS 7 ja converte data ISO em DateTime; PS 5.1 deixa string
+    if ($hb -is [datetime]) { $hbUtc = $hb.ToUniversalTime() }
+    else { $hbUtc = [DateTimeOffset]::Parse([string]$hb, [Globalization.CultureInfo]::InvariantCulture).UtcDateTime }
+    $age = (Get-Date).ToUniversalTime() - $hbUtc
+    $ageTxt = if ($age.TotalMinutes -lt 1) { "{0:N0}s" -f [Math]::Max(0, $age.TotalSeconds) } elseif ($age.TotalHours -lt 2) { "{0:N0} min" -f $age.TotalMinutes } else { "{0:N1} h" -f $age.TotalHours }
+    $late = if ($age.TotalMinutes -gt 5) { " ATRASADO" } else { "" }
+    return "heartbeat ha $ageTxt$late | lista aplicada=$ap"
+}
+
 # --- SetCentralUrl ---------------------------------------------------------
 if ($Action -eq "SetCentralUrl") {
     $remote = (@'
@@ -383,6 +473,23 @@ Get-Service IPBan, IPBanCompanion -ErrorAction SilentlyContinue | ForEach-Object
 "--- tarefa ---"
 $tk = Get-ScheduledTask -TaskName "IPBanSaaS-InstallServices" -ErrorAction SilentlyContinue
 if ($tk) { "estado: {0} | ultimo resultado: {1}" -f $tk.State, (Get-ScheduledTaskInfo $tk).LastTaskResult }
+"--- override imposto ---"
+$ovDir = "C:\IPBan"
+$svc0 = Get-CimInstance Win32_Service -Filter "Name='IPBanCompanion'" -ErrorAction SilentlyContinue
+if ($svc0) { try { $d0 = (Get-Content (Join-Path (Split-Path ($svc0.PathName -replace '"', '')) "appsettings.json") -Raw | ConvertFrom-Json).CompanionAgent.IpBanDirectory; if ($d0) { $ovDir = $d0 } } catch { } }
+$ovPath = Join-Path $ovDir "ipban.override.config"
+if (Test-Path $ovPath) {
+    try {
+        $ox = [xml](Get-Content $ovPath -Raw)
+        $vals = foreach ($k in "UseDefaultBannedIPAddressHandler", "ProcessInternalIPAddresses") {
+            $n = @($ox.configuration.appSettings.add | Where-Object { $_.key -eq $k }) | Select-Object -Last 1
+            $v = if ($n) { [string]$n.value } else { "(ausente)" }
+            "{0}={1}{2}" -f $k, $v, $(if ($v -ne "false") { " ATENCAO (deveria ser false)" } else { "" })
+        }
+        "{0}: {1}" -f $ovPath, ($vals -join " | ")
+    } catch { "ATENCAO: override ilegivel em ${ovPath}: $($_.Exception.Message)" }
+} elseif (Get-Service IPBan -ErrorAction SilentlyContinue) { "ATENCAO: override nao existe em $ovPath (IPBan instalado com o handler padrao)" }
+else { "override nao existe em $ovPath (IPBan nao instalado)" }
 "--- lista negra ---"
 $svc = Get-CimInstance Win32_Service -Filter "Name='IPBanCompanion'" -ErrorAction SilentlyContinue
 if ($svc) {
@@ -438,7 +545,7 @@ Get-WinEvent -FilterHashtable @{ LogName = "Application"; StartTime = (Get-Date)
 
 $StatusLineScript = @'
 $ErrorActionPreference = "SilentlyContinue"
-$r = [ordered]@{ result = "(sem log)"; ipban = "ausente"; companion = "ausente"; blacklist = $null; rules = 0; ruleIps = 0; task = $null }
+$r = [ordered]@{ result = "(sem log)"; ipban = "ausente"; companion = "ausente"; blacklist = $null; handler = "(sem override)"; internal = "(sem override)"; rules = 0; ruleIps = 0; task = $null }
 $log = "C:\IPBan\install-services.log"
 if (Test-Path $log) {
     $m = Select-String -LiteralPath $log -Pattern "RESULT: " | Select-Object -Last 1
@@ -454,9 +561,16 @@ if ($svc) {
 }
 $ov = Join-Path $ipdir "ipban.override.config"
 if (Test-Path $ov) {
-    $ovx = [xml](Get-Content $ov -Raw)
-    $bl = ($ovx.configuration.appSettings.add | Where-Object { $_.key -eq "Blacklist" }).value
-    $r.blacklist = @("$bl" -split "," | Where-Object { $_ }).Count
+    try {
+        $ovx = [xml](Get-Content $ov -Raw)
+        $bl = ($ovx.configuration.appSettings.add | Where-Object { $_.key -eq "Blacklist" }).value
+        $r.blacklist = @("$bl" -split "," | Where-Object { $_ }).Count
+        # Valores impostos pelo instalador (cobre o "RESULT: OK (aviso: override nao imposto)")
+        $n = @($ovx.configuration.appSettings.add | Where-Object { $_.key -eq "UseDefaultBannedIPAddressHandler" }) | Select-Object -Last 1
+        $r.handler = if ($n) { [string]$n.value } else { "(ausente)" }
+        $n = @($ovx.configuration.appSettings.add | Where-Object { $_.key -eq "ProcessInternalIPAddresses" }) | Select-Object -Last 1
+        $r.internal = if ($n) { [string]$n.value } else { "(ausente)" }
+    } catch { $r.handler = "(ilegivel)"; $r.internal = "(ilegivel)" }
 }
 $rules = @(Get-NetFirewallRule -DisplayName "IPBan_GlobalBlacklist*")
 $r.rules = $rules.Count
@@ -473,23 +587,37 @@ if ($Action -eq "Status") {
         if ($r.Output) { Write-Host $r.Output }
         if ($r.Error) { Write-Host $r.Error -ForegroundColor Yellow }
         if ($r.NoResponse) { [void]$pending.Add([pscustomobject]@{ M = $t; Why = $r.Error }) }
+        Write-Section "central ($CentralBaseUrl, loja $($t.StoreKey))"
+        $cv = Get-CentralView @($t.StoreKey)
+        $cs = Format-CentralState $cv $t
+        Write-Host "  $cs" -ForegroundColor $(if ($cs -match "ATRASADO|sem cadastro|HTTP|nao consultado") { "Yellow" } else { "Green" })
         Show-Pending
         return
     }
     $res = Invoke-RemoteMany $targets $StatusLineScript $Throttle
+    $cv = Get-CentralView @($targets | ForEach-Object { $_.StoreKey } | Sort-Object -Unique)
     $rows = foreach ($t in $targets) {
         $r = $res[$t.Id]
+        $cs = Format-CentralState $cv $t
         $j = Get-TaggedJson $r.Output "STS"
         if (-not $j) {
-            [void]$pending.Add([pscustomobject]@{ M = $t; Why = $(if ($r.Error) { $r.Error } else { "saida sem linha STS" }) })
+            [void]$pending.Add([pscustomobject]@{ M = $t; Why = "$(if ($r.Error) { $r.Error } else { 'saida sem linha STS' }) | central: $cs" })
             continue
         }
+        # Override fora do imposto (ou ausente/ilegivel com IPBan instalado) = ATENCAO
+        $ovTxt = "handler=$($j.handler) internas=$($j.internal)"
+        if ($j.ipban -ne "ausente" -and ("$($j.handler)" -ne "false" -or "$($j.internal)" -ne "false")) { $ovTxt = "ATENCAO $ovTxt" }
         [pscustomobject]@{
             Hostname = $t.Hostname; Loja = $t.StoreKey; IPBan = $j.ipban; Companion = $j.companion
-            Blacklist = $j.blacklist; Regras = "$($j.rules) ($($j.ruleIps) IPs)"; Tarefa = $j.task; Result = $j.result
+            Blacklist = $j.blacklist; Override = $ovTxt; Regras = "$($j.rules) ($($j.ruleIps) IPs)"; Tarefa = $j.task
+            Central = $cs; Result = $j.result
         }
     }
-    $rows | Format-Table -AutoSize -Wrap | Out-String -Width 250 | Write-Host
+    $rows | Format-Table -AutoSize -Wrap | Out-String -Width 300 | Write-Host
+    $warn = @($rows | Where-Object { $_.Override -like "ATENCAO*" })
+    if ($warn.Count -gt 0) { Write-Host "override fora do imposto (handler/internas != false): $(($warn | ForEach-Object { $_.Hostname }) -join ', ')" -ForegroundColor Red }
+    $late = @($rows | Where-Object { $_.Central -match "ATRASADO|sem cadastro" })
+    if ($late.Count -gt 0) { Write-Host "central: heartbeat atrasado ou sem cadastro: $(($late | ForEach-Object { $_.Hostname }) -join ', ')" -ForegroundColor Yellow }
     Show-Pending
     return
 }
@@ -720,10 +848,7 @@ try {
 
     $needEnroll = @($work | Where-Object { $Action -eq "Install" -and ($Reenroll -or -not $probe[$_.Id].token) })
     if ($needEnroll.Count -gt 0) {
-        $tenantKey = az keyvault secret show --vault-name $KeyVault --name $KeyVaultSecret --query value -o tsv
-        if ($LASTEXITCODE -ne 0 -or -not $tenantKey) { throw "nao consegui ler $KeyVaultSecret do Key Vault $KeyVault (rode 'az login')" }
-        $tenantKey = "$tenantKey".Trim()
-        if ($tenantKey -notmatch '^ipbt_') { $tenantKey = $null; throw "valor de $KeyVaultSecret fora do formato esperado (ipbt_...)" }
+        $tenantKey = Get-TenantKey
     }
 
     # Uploads compartilhados (SAS leitura 2h)
@@ -745,6 +870,11 @@ try {
     foreach ($t in $work) {
         Write-Section "$($t.Hostname) ($($t.Location)) loja=$($t.StoreKey)"
         $enrollUrl = ""; $enrollBlob = $null
+        # Maquina que ja tinha token: o cadastro gira o token e o antigo deixa de
+        # valer no central. Se o novo nao chegar, so -Reenroll conserta (sem ele a
+        # sondagem ve token=true e mantem o antigo, morto).
+        $rotating = $Action -eq "Install" -and $probe[$t.Id] -and $probe[$t.Id].token
+        $redo = if ($rotating) { "rodar de novo com -Reenroll" } else { "rodar de novo" }
         if ($needEnroll -contains $t) {
             $resp = $null
             try {
@@ -755,12 +885,15 @@ try {
                 $code = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { "sem resposta" }
                 Write-Host "  cadastro no central falhou (HTTP $code) -- maquina pulada" -ForegroundColor Red
                 [void]$rows.Add([pscustomobject]@{ Hostname = $t.Hostname; Loja = $t.StoreKey; Cadastro = "FALHOU ($code)"; Disparo = "-" })
+                # Sem resposta o central pode ter girado o token mesmo assim
+                [void]$pending.Add([pscustomobject]@{ M = $t; Why = "cadastro no central falhou (HTTP $code): $redo" })
                 continue
             }
             if (-not $resp -or "$($resp.token)" -notmatch '^ipbm_[A-Za-z0-9_-]+$' -or "$($resp.externalId)" -ne $t.Id) {
                 $resp = $null
                 Write-Host "  resposta do cadastro inesperada (sem token valido ou externalId diferente) -- maquina pulada" -ForegroundColor Red
                 [void]$rows.Add([pscustomobject]@{ Hostname = $t.Hostname; Loja = $t.StoreKey; Cadastro = "resposta invalida"; Disparo = "-" })
+                [void]$pending.Add([pscustomobject]@{ M = $t; Why = "resposta do cadastro no central invalida: $redo" })
                 continue
             }
             $enrollBlob = "ipban-enroll-$([guid]::NewGuid().ToString('N')).json"
@@ -771,6 +904,8 @@ try {
             catch {
                 Write-Host "  falha ao gravar o blob do cadastro ($($_.Exception.Message)) -- maquina pulada" -ForegroundColor Red
                 [void]$rows.Add([pscustomobject]@{ Hostname = $t.Hostname; Loja = $t.StoreKey; Cadastro = "blob falhou"; Disparo = "-" })
+                $why = if ($rotating) { "token girado e nao entregue (blob do cadastro falhou): rodar de novo com -Reenroll" } else { "cadastrado no central sem entrega (blob do cadastro falhou): rodar de novo" }
+                [void]$pending.Add([pscustomobject]@{ M = $t; Why = $why })
                 continue
             } finally { $json = $null }
             Write-Host "  cadastrado no central (machineId gravado no central; token so no blob da maquina)"
@@ -787,7 +922,15 @@ try {
             if (Remove-Blob $enrollBlob) { $enrollBlobs.Remove($enrollBlob) }
         }
         $disp = if ($r.Output -match "(?m)^OK tarefa") { "OK" } elseif ($r.Output -match "(?m)^ERRO: (.*)$") { "ERRO: $($Matches[1].Trim())" } elseif ($r.NoResponse) { "sem resposta" } else { "?" }
-        if ($r.NoResponse) { [void]$pending.Add([pscustomobject]@{ M = $t; Why = "disparo sem resposta -- conferir com -Action Status" }) }
+        if ($enrollBlob -and $disp -ne "OK") {
+            # Cadastro feito no central mas a tarefa nao confirmou: o token novo pode
+            # nunca chegar na maquina (blob nao baixado, SHA, tarefa, timeout, ERRO).
+            $why = if ($rotating) { "token girado e nao entregue: rodar de novo com -Reenroll" } else { "cadastrado no central sem entrega: rodar de novo" }
+            [void]$pending.Add([pscustomobject]@{ M = $t; Why = "$why (disparo: $disp)" })
+        } elseif ($disp -ne "OK") {
+            $why = if ($r.NoResponse) { "disparo sem resposta -- conferir com -Action Status" } else { "disparo nao confirmado ($disp)" }
+            [void]$pending.Add([pscustomobject]@{ M = $t; Why = $why })
+        }
         [void]$rows.Add([pscustomobject]@{ Hostname = $t.Hostname; Loja = $t.StoreKey; Cadastro = $(if ($enrollBlob) { "novo" } elseif ($Action -eq "Install") { "mantido" } else { "-" }); Disparo = $disp })
     }
 } finally {

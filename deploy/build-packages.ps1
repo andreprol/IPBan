@@ -86,7 +86,7 @@ try {
 
     function New-FlatZip([string]$srcDir, [string]$zipPath) {
         if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
-        $root = (Resolve-Path $srcDir).Path.TrimEnd('\')
+        $root = (Get-Item -LiteralPath $srcDir).FullName.TrimEnd('\')
         $zip = [System.IO.Compression.ZipFile]::Open($zipPath, 'Create')
         try {
             foreach ($f in Get-ChildItem -Path $root -Recurse -File) {
@@ -96,10 +96,51 @@ try {
         } finally { $zip.Dispose() }
     }
 
+    # Allowlist of the shipped zip: every entry must be a file of that publish output
+    # (same relative path, nothing extra, nothing missing, no '..' or absolute path), and
+    # json/config files are allowed ONLY as: <root>\*.deps.json, <root>\*.runtimeconfig.json
+    # and the package's own root config (appsettings.json for the Companion, ipban.config
+    # for IPBan). Anything else (nested appsettings, ipban.override.config, stray json
+    # swept in by the SDK globs) fails the build: it would be extracted on every machine.
+    function Test-ZipAllowlist([string]$zipPath, [string]$srcDir, [string]$rootConfig) {
+        # Get-Item: mesmo formato de caminho do Get-ChildItem (nome 8.3 expandido)
+        $root = (Get-Item -LiteralPath $srcDir).FullName.TrimEnd('\')
+        $expected = @{}
+        foreach ($f in Get-ChildItem -Path $root -Recurse -File) {
+            $expected[$f.FullName.Substring($root.Length + 1).Replace('\', '/').ToLowerInvariant()] = $true
+        }
+        $bad = New-Object System.Collections.ArrayList
+        $seen = @{}
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+        try {
+            foreach ($e in $zip.Entries) {
+                $n = $e.FullName
+                $k = $n.ToLowerInvariant()
+                if ($n -match '(^|/)\.\.(/|$)' -or $n -match '^[/\\]' -or $n -match '^[A-Za-z]:' -or $n.Contains('\')) { [void]$bad.Add("$n (caminho invalido)"); continue }
+                if (-not $expected.ContainsKey($k)) { [void]$bad.Add("$n (nao veio do publish)"); continue }
+                $seen[$k] = $true
+                if ($k -match '\.(json|config)$') {
+                    $atRoot = -not $k.Contains('/')
+                    $ok = $atRoot -and ($k -like '*.deps.json' -or $k -like '*.runtimeconfig.json' -or $k -eq $rootConfig.ToLowerInvariant())
+                    if (-not $ok) { [void]$bad.Add("$n (json/config fora da lista permitida)") }
+                }
+            }
+        } finally { $zip.Dispose() }
+        foreach ($k in $expected.Keys) { if (-not $seen.ContainsKey($k)) { [void]$bad.Add("$k (no publish mas fora do zip)") } }
+        if ($bad.Count -gt 0) {
+            # Zip reprovado nao pode ficar em publish\ (o dispatcher sobe o que achar la)
+            Remove-Item -Force $zipPath -ErrorAction SilentlyContinue
+            Fail ("allowlist do pacote $(Split-Path -Leaf $zipPath) falhou (zip apagado): " + ($bad -join ', '))
+        }
+        Write-Host ("allowlist OK: {0} ({1} arquivos)" -f (Split-Path -Leaf $zipPath), $seen.Count)
+    }
+
     $ipbanZip = Join-Path $pub 'ipban-svc.zip'
     $compZip  = Join-Path $pub 'companionagent-svc.zip'
     New-FlatZip $ipbanDir $ipbanZip
     New-FlatZip $compDir $compZip
+    Test-ZipAllowlist $ipbanZip $ipbanDir 'ipban.config'
+    Test-ZipAllowlist $compZip $compDir 'appsettings.json'
 
     foreach ($z in @($ipbanZip, $compZip)) {
         $h = (Get-FileHash -Algorithm SHA256 -Path $z).Hash.ToLower()

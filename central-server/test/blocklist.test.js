@@ -200,8 +200,25 @@ describe('heartbeat entrega a lista', () => {
     expect(status.status).toBe(200);
     expect(status.body).toMatchObject({ version, count: 2 });
     expect(status.body.machines).toEqual([
-      expect.objectContaining({ hostname: 'BRUNO-TEST', applied: true }),
+      expect.objectContaining({ hostname: 'BRUNO-TEST', externalId: null, applied: true }),
     ]);
+  });
+
+  test('GET devolve o externalId de cada maquina (cliente casa pelo proprio id)', async () => {
+    const ext = '3e24ef14-1b14-4be3-b876-8b794be6a3c3';
+    await pool.query('UPDATE machine SET external_id = $1 WHERE id = $2', [ext, machineId]);
+    try {
+      const status = await request(app)
+        .get('/api/sites/escritorio_central/blocklist')
+        .set('Authorization', `Bearer ${API_KEY}`);
+      expect(status.status).toBe(200);
+      expect(status.body.machines).toEqual([
+        expect.objectContaining({ hostname: 'BRUNO-TEST', externalId: ext }),
+      ]);
+      expect(status.body.machines[0]).toHaveProperty('lastHeartbeatAt');
+    } finally {
+      await pool.query('UPDATE machine SET external_id = NULL WHERE id = $1', [machineId]);
+    }
   });
 
   test('lista vazia tambem e entregue (limpa a Blacklist na maquina)', async () => {

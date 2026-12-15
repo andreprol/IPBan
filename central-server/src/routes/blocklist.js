@@ -60,7 +60,8 @@ router.put('/:key/blocklist', tenantAuth, parseLargeJson, async (req, res, next)
 });
 
 // GET /api/sites/:key/blocklist — estado da loja: versao atual e quais
-// maquinas ja aplicaram (sem devolver a lista de IPs).
+// maquinas ja aplicaram (sem devolver a lista de IPs). Cada maquina leva o
+// externalId (null se cadastrada a mao) pro cliente casar com o proprio id.
 router.get('/:key/blocklist', tenantAuth, async (req, res, next) => {
   try {
     const site = await findSite(req.tenantId, req.params.key);
@@ -72,7 +73,7 @@ router.get('/:key/blocklist', tenantAuth, async (req, res, next) => {
       [site.id]
     );
     const machines = await pool.query(
-      `SELECT hostname, blocklist_version, blocklist_applied_at, last_heartbeat_at
+      `SELECT hostname, external_id, blocklist_version, blocklist_applied_at, last_heartbeat_at
        FROM machine WHERE site_id = $1 ORDER BY hostname`,
       [site.id]
     );
@@ -84,6 +85,8 @@ router.get('/:key/blocklist', tenantAuth, async (req, res, next) => {
       updatedAt: current ? current.updated_at : null,
       machines: machines.rows.map((m) => ({
         hostname: m.hostname,
+        // id da maquina no sistema do cliente (Delirio): o hostname nao e unico
+        externalId: m.external_id,
         applied: current !== null && m.blocklist_version === current.version,
         appliedAt: m.blocklist_applied_at,
         lastHeartbeatAt: m.last_heartbeat_at,
