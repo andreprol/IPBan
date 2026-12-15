@@ -9,8 +9,9 @@ segredo de admin). Comandos marcados "VM central" rodam no shell da VM do centra
 ## A. Deploy do central (VM central)
 
 1. Backup do banco antes de tudo:
-   `sudo -u postgres pg_dump -Fc ipban_saas > /root/ipban_saas-$(date +%Y%m%d-%H%M).pgc`
-   Conferir que o arquivo existe e nao esta vazio (`ls -l /root/ipban_saas-*.pgc`).
+   `sudo -u postgres pg_dump -Fc ipban_saas | sudo tee /root/ipban_saas-$(date +%Y%m%d-%H%M).pgc >/dev/null`
+   (o `tee` com sudo grava em `/root` mesmo sem ser root; um `>` direto falharia).
+   Conferir que o arquivo existe e nao esta vazio (`sudo ls -l /root/ipban_saas-*.pgc`).
 2. Atualizar o codigo:
    `cd /opt/ipban-saas && sudo git -c safe.directory=/opt/ipban-saas pull --ff-only origin master`
    `cd central-server && sudo npm ci --omit=dev --no-audit --no-fund && sudo chown -R ipban:ipban /opt/ipban-saas`
@@ -31,7 +32,11 @@ segredo de admin). Comandos marcados "VM central" rodam no shell da VM do centra
    `sudo -u postgres psql -d ipban_saas -c "SELECT hostname, external_id, last_heartbeat_at FROM machine WHERE hostname='Bruno';"`
    Rodar 2x com ~1 min de intervalo: `last_heartbeat_at` tem que avancar.
    Sem avanco: `sudo journalctl -u ipban-central -n 50 --no-pager` (nunca `-f` em sessao remota).
-   Falhou de vez: parar aqui e restaurar o backup (`pg_restore --clean`) + voltar o commit.
+   Falhou de vez: parar aqui e restaurar o backup, nesta ordem:
+   `sudo systemctl stop ipban-central`
+   `sudo -u postgres pg_restore --clean -d ipban_saas /root/<arquivo>.pgc`
+   voltar o codigo pro commit anterior (`cd /opt/ipban-saas && sudo git -c safe.directory=/opt/ipban-saas reset --hard <commit-anterior>`; reinstalar deps com `npm ci` se o lock mudou)
+   `sudo systemctl start ipban-central`
 6. GET das 10 lojas (PC do Andre, PowerShell):
    ```
    $k = az keyvault secret show --vault-name kv-dt-manager --name IPBAN-SAAS-API-KEY --query value -o tsv
@@ -42,8 +47,10 @@ segredo de admin). Comandos marcados "VM central" rodam no shell da VM do centra
    $k = $null
    ```
    Esperado: 10 linhas, nenhum 404/401; cada maquina vem com `externalId`.
-7. Conferir que o Delirio fala com o MESMO central que o dispatcher: `IPBAN_SAAS_URL` no `.env`
-   do servidor Delirio (as 2 VMs do HA; ler so essa linha, nunca a da chave) tem que ser
+7. Conferir que o Delirio fala com o MESMO central que o dispatcher: `IPBAN_SAAS_URL` fica no bloco
+   `env` de `server/ecosystem.config.js` (nao no `.env`). Conferir no repo com
+   `grep -n IPBAN_SAAS_URL server/ecosystem.config.js` e, nas 2 VMs do HA, em
+   `/opt/dt-manager/ecosystem.config.js` (ler so essa linha, nunca a da chave). Tem que ser
    exatamente `https://ipban.softwareinovations.com.br` (= `-CentralBaseUrl` padrao do
    dispatcher). Diferente: corrigir antes de seguir (senao o roster vai pra um central e as
    maquinas pra outro).
@@ -106,9 +113,14 @@ segredo de admin). Comandos marcados "VM central" rodam no shell da VM do centra
 
 - Desinstalar uma maquina (servicos e regras removidos; pastas ficam):
   `.\dispatch-install-services.ps1 -Hostname "^<HOST>$" -Action Uninstall`
-- Desligar o envio do Delirio (antes de mexer na lista, senao o reenvio de 15 min repoe):
-  `FEATURE_IPBAN_SAAS_SYNC=false` no `.env` do servidor Delirio nas 2 VMs do HA e reiniciar com
-  `bash /opt/dt-manager/infra/safe-restart.sh` (nunca `pm2 restart` direto).
+- Desligar o envio do Delirio PRIMEIRO (antes de mexer na lista: com o sync ligado, uma lista
+  esvaziada e sobrescrita pelo reenvio de 15 min). O valor e fixo no env do app PM2 em
+  `server/ecosystem.config.js` (`FEATURE_IPBAN_SAAS_SYNC: 'true'`); `.env` nao tem efeito, pois o
+  `safe-restart.sh` roda `pm2 start ecosystem.config.js`. Caminho suportado: trocar essa linha
+  para `'false'` no repo, commit + push -> o CI faz deploy nas 2 VMs do HA (que roda o
+  `safe-restart.sh`). Emergencia: editar `/opt/dt-manager/ecosystem.config.js` na mao nas DUAS
+  VMs e rodar `bash /opt/dt-manager/infra/safe-restart.sh` (nunca `pm2 restart` direto); o
+  proximo deploy do CI sobrescreve essa edicao, entao o repo tem que ser corrigido tambem.
 - Esvaziar a lista de uma loja (as maquinas limpam a Blacklist no proximo heartbeat):
   ```
   $k = az keyvault secret show --vault-name kv-dt-manager --name IPBAN-SAAS-API-KEY --query value -o tsv
