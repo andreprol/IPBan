@@ -72,8 +72,32 @@ segredo de admin). Comandos marcados "VM central" rodam no shell da VM do centra
     - com disco C: < 1 GB;
     - com RDPGuard (conflito de regra/banimento: avaliar caso a caso antes).
     Essas ficam fora dos lotes (usar `-Hostname` so nas aptas, ou corrigir antes).
+    Resultado 15/12/2026 (`inventory-20261215-095314.csv`): 31/112 aptas; 81 com firewall
+    desligado (8 de 9 BOH, 32 de 36 TERM, 39 de 65 demais); 8 offline; 7 HTTP 500.
+
+## D2. Ligar o firewall nas nao-BOH/TERM (FORA do horario de loja)
+
+BOH e TERM (Aloha) ficam de fora ate decidir se o Aloha precisa do firewall desligado.
+`FirewallOn` so liga perfis desligados, cria antes a regra `IPBanSaaS-RedeInterna-Entrada`
+(entrada Allow de 10/8, 172.16/12, 192.168/16, 169.254/16, fc00::/7, fe80::/10, so nesses
+perfis), aborta sem mexer se houver saida Block / firewall de terceiro, e desfaz sozinho se a
+maquina perder saida TCP para o servidor do Delirio:443. Estado original em
+`C:\ProgramData\IPBanSaaS\firewall-before.json`.
+
+10a. Confirmar com o Andre que nenhuma VPN entre lojas usa faixa fora das acima (ex.: 100.64/10).
+10b. Piloto: `.\dispatch-install-services.ps1 -Hostname "^DP-ESC$" -Action FirewallOn`
+     Esperado `Result OK`, `Depois Dom=on Pri=on Pub=on`. Conferir na maquina: compartilhamento,
+     impressora, sistemas usados.
+10c. Resto: `.\dispatch-install-services.ps1 -All -Action FirewallOn -ExcludeHostname 'BOH|^TERM|^WIN-RS6C9BGDIJ5$' -Max 80`
+     (WIN-RS6C9BGDIJ5 fora: servidor com RDPGuard, papel desconhecido).
+10d. Problema numa maquina: `.\dispatch-install-services.ps1 -Hostname "^<HOST>$" -Action FirewallRollback`
+10e. Inventory de novo (passo 10) para a lista nova de aptas.
 
 ## E. Bruno primeiro
+
+FEITO 15/12/2026 10:46: token mantido, override false/false imposto (antes estava ausente =
+handler true, mandava IP banido + usuario tentado pro api.ipban.com), 2560 IPs em 3 regras,
+heartbeat 3s, lista aplicada=sim. Repetir so se o Status voltar a mostrar ATENCAO.
 
 11. `.\dispatch-install-services.ps1 -Hostname "^Bruno$" -Action Install` (SEM `-Reenroll`).
     Esperado: sondagem `token=True -> mantem token` (sem cadastro, sem Key Vault), disparo
@@ -87,7 +111,7 @@ segredo de admin). Comandos marcados "VM central" rodam no shell da VM do centra
 
 ## F. Uma BOH do zero + observar 24-48h
 
-13. Escolher 1 BOH apta no inventario: `.\dispatch-install-services.ps1 -Hostname "^<HOST-BOH>$" -Action Install`
+13. Escolher 1 BOH apta no inventario (15/12: so a BSHOPBOH; firewall ligado e RDP 3389 aberto): `.\dispatch-install-services.ps1 -Hostname "^<HOST-BOH>$" -Action Install`
 14. Status logo depois e de novo em 24h e 48h (`-Hostname ... -Action Status`). Conferir:
     - regras GlobalBlacklist ativas, IPs = `count` da loja no passo 6;
     - central: heartbeat nunca ATRASADO, `lista aplicada=sim`;
