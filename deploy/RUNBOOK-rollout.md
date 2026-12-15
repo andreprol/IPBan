@@ -85,6 +85,11 @@ maquina perder saida TCP para o servidor do Delirio:443. Estado original em
 `C:\ProgramData\IPBanSaaS\firewall-before.json`.
 
 10a. Confirmar com o Andre que nenhuma VPN entre lojas usa faixa fora das acima (ex.: 100.64/10).
+     FEITO 15/12/2026 (lido no pfSense do Escritorio Central, route17, so leitura): IPsec
+     VPN_METRO (hub Metropolitano 201.76.172.74) com 10 Phase 2, todas 192.168.x/24 (0, 10, 12,
+     13, 14, 15, 16, 18, 20, 22 <-> 17); OpenVPN Remote Access tunel 10.0.8.0/24; sem OpenVPN
+     client, sem WireGuard. Tudo dentro de RFC1918 -> a regra IPBanSaaS-RedeInterna-Entrada cobre.
+     Nao conferido: o pfSense do proprio Metropolitano (tuneis loja<->loja la dentro).
 10b. Piloto: `.\dispatch-install-services.ps1 -Hostname "^DP-ESC$" -Action FirewallOn`
      Esperado `Result OK`, `Depois Dom=on Pri=on Pub=on`. Conferir na maquina: compartilhamento,
      impressora, sistemas usados.
