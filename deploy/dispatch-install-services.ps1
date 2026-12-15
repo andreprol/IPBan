@@ -51,6 +51,23 @@
                  heartbeat > 5 min = ATRASADO; ausente = "sem cadastro no central".
       Uninstall  dispara o instalador com -Action Uninstall (mesmo mecanismo).
       SetCentralUrl  troca CentralServerBaseUrl do Companion e reinicia o servico.
+      FirewallOn liga os perfis do Firewall do Windows que estiverem desligados
+                 (ActiveStore; padrao -Max 3) e cria ANTES a regra "IPBanSaaS-RedeInterna-Entrada"
+                 (so nesses perfis):
+                 libera entrada de 10/8, 172.16/12, 192.168/16, 169.254/16, fc00::/7,
+                 fe80::/10 -- a rede interna (caixa, BOH, compartilhamento, impressora,
+                 VPN entre lojas) continua passando como antes; so a entrada vinda da
+                 internet passa a seguir as regras do Windows (e a lista do IPBan).
+                 Guarda o estado original em C:\ProgramData\IPBanSaaS\firewall-before.json
+                 (so na 1a vez). Nao mexe se algum perfil tiver saida padrao Block
+                 (cortaria o agent), regra de saida Block ativa ou firewall de terceiro.
+                 Depois de ligar testa TCP ao servidor do Delirio:443; sem saida, desfaz na hora
+                 (loja que sai por proxy daria falso negativo: desfaz, lado seguro). Checagens
+                 > 15s -> aborta antes de ligar (o canal mata o PowerShell aos 30s).
+                 Idempotente: perfil ja ligado fica como esta.
+      FirewallRollback  volta os perfis ao estado do firewall-before.json e remove a
+                 regra se foi o FirewallOn que a criou.
+    -ExcludeHostname <regex>: tira da selecao (ex.: 'BOH|^TERM' deixa Aloha de fora).
 
     -DryRun: lista alvos, exclusoes, loja de cada um e os passos, SEM rede alem do
     GET /api/machines (com -MachinesJsonPath, nem isso: le um JSON local).
@@ -76,7 +93,9 @@ param(
     [Parameter(Mandatory, ParameterSetName = "Hostname")][string]$Hostname,
     [Parameter(Mandatory, ParameterSetName = "Location")][string]$Location,
     [Parameter(Mandatory, ParameterSetName = "All")][switch]$All,
-    [ValidateSet("Inventory", "Install", "Status", "Uninstall", "SetCentralUrl")][string]$Action = "Install",
+    [ValidateSet("Inventory", "Install", "Status", "Uninstall", "SetCentralUrl", "FirewallOn", "FirewallRollback")][string]$Action = "Install",
+    # Regex: hostnames que saem da selecao (vale para qualquer acao)
+    [string]$ExcludeHostname,
     [switch]$BohFirst,
     # Tamanho do lote. Padrao (sem -Max): 3 em Install/Uninstall (~76 MB por
     # maquina nova no link da loja, dividido com o POS), sem limite nas demais.
@@ -145,14 +164,14 @@ function Write-Section([string]$t) { Write-Host ""; Write-Host "== $t ==" -Foreg
 # ---------------------------------------------------------------------------
 # 0. Parametros
 if ($PSCmdlet.ParameterSetName -ne "Hostname" -and -not $PSBoundParameters.ContainsKey("Action")) {
-    throw "com -Location/-All informe -Action explicitamente (Inventory, Install, Status, Uninstall, SetCentralUrl)"
+    throw "com -Location/-All informe -Action explicitamente (Inventory, Install, Status, Uninstall, SetCentralUrl, FirewallOn, FirewallRollback)"
 }
 if ($MachinesJsonPath -and -not $DryRun) { throw "-MachinesJsonPath so vale com -DryRun (ids falsos nunca vao pra API)" }
 if ($Action -eq "SetCentralUrl" -and -not $CentralUrl) { throw "-CentralUrl obrigatorio com -Action SetCentralUrl" }
 # Lote: -Max explicito vale sempre; sem ele, 3 em Install/Uninstall (download
 # de ~76 MB por maquina no link da loja) e sem limite nas acoes leves.
 if ($PSBoundParameters.ContainsKey("Max")) { $batchMax = $Max }
-elseif ($Action -in @("Install", "Uninstall")) { $batchMax = 3 }
+elseif ($Action -in @("Install", "Uninstall", "FirewallOn")) { $batchMax = 3 }
 else { $batchMax = [int]::MaxValue }
 # Barra final viraria \" na linha de comando da tarefa (-CompanionDir "C:\x\").
 if ($CompanionDir) {
@@ -195,6 +214,12 @@ switch ($PSCmdlet.ParameterSetName) {
     "All"      { $matched = $fleet }
 }
 $excluded = @(); $eligible = @()
+if ($ExcludeHostname) {
+    foreach ($m in @($matched | Where-Object { $_.Hostname -match $ExcludeHostname })) {
+        $excluded += [pscustomobject]@{ M = $m; Why = "-ExcludeHostname '$ExcludeHostname'" }
+    }
+    $matched = @($matched | Where-Object { $_.Hostname -notmatch $ExcludeHostname })
+}
 foreach ($m in $matched) {
     $g = [guid]::Empty
     if (-not $m.StoreKey) { $excluded += [pscustomobject]@{ M = $m; Why = "localidade '$($m.Location)' nao e loja" } }
@@ -236,6 +261,10 @@ function Show-Pending {
     $pending | ForEach-Object { Write-Host ("  - {0} ({1}) loja={2}: {3}" -f $_.M.Hostname, $_.M.Location, $_.M.StoreKey, $_.Why) -ForegroundColor Yellow }
 }
 
+# Regra criada pelo FirewallOn: libera entrada da rede interna (RFC1918, link-local, ULA)
+$FwRuleName = "IPBanSaaS-RedeInterna-Entrada"
+$FwInternal = @("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10")
+
 # ---------------------------------------------------------------------------
 # 3. Modo seco: so descreve
 $pkgIpBan = Join-Path $PackageDir "ipban-svc.zip"
@@ -263,6 +292,19 @@ if ($DryRun) {
             Write-Host "     por maquina: ultimo heartbeat (ATRASADO se > 5 min) e lista aplicada, casando externalId == id do Delirio"
         }
         "SetCentralUrl" { Write-Host "  por alvo: run_powershell -> CentralServerBaseUrl=$CentralUrl no appsettings do Companion + restart do servico" }
+        "FirewallOn" {
+            Write-Host "  por alvo (ate $Throttle em paralelo): run_powershell ->"
+            Write-Host "     1) le os perfis (ActiveStore); todos ligados -> nada a fazer"
+            Write-Host "     2) aborta sem mexer se: saida padrao Block, regra de SAIDA Block ativa, firewall de terceiro"
+            Write-Host "     3) grava C:\ProgramData\IPBanSaaS\firewall-before.json (so se nao houver um valido; pasta SYSTEM+Administradores)"
+            Write-Host "     4) cria/ajusta regra $FwRuleName so nos perfis desligados (entrada Allow de $($FwInternal -join ', '))"
+            Write-Host "     5) liga os perfis desligados; testa TCP $(([Uri]$ServidorURL).Host):443 -- falhou -> desfaz na hora"
+            Write-Host "     padrao -Max 3 (canario); use -Max para lote maior"
+        }
+        "FirewallRollback" {
+            Write-Host "  por alvo (ate $Throttle em paralelo): run_powershell -> desliga os perfis que estavam desligados no firewall-before.json,"
+            Write-Host "     remove $FwRuleName se foi criada pelo FirewallOn, renomeia o json para firewall-before.restored-<data>.json"
+        }
         "Uninstall" {
             Write-Host "  1x: sobe install-services.ps1 pro Blob $StorageAccount/$Container (SAS leitura 2h)"
             Write-Host "  por alvo: run_powershell -> pasta C:\Windows\Temp\ipban-install-<guid> (SYSTEM+Administradores), baixa o instalador, confere SHA256, tarefa SYSTEM '$TaskName' com -Action Uninstall"
@@ -444,6 +486,133 @@ try {
         if ($r.NoResponse) { [void]$pending.Add([pscustomobject]@{ M = $t; Why = $r.Error }) }
     }
     Write-DecisionLog "troca CentralServerBaseUrl do Companion para $CentralUrl"
+    Show-Pending
+    return
+}
+
+# --- FirewallOn / FirewallRollback -----------------------------------------
+if ($Action -in @("FirewallOn", "FirewallRollback")) {
+    $fwOn = @'
+$o = [ordered]@{ ok = $false }
+$sw = [Diagnostics.Stopwatch]::StartNew()
+try {
+    $ErrorActionPreference = "Stop"
+    $rule = "__RULE__"
+    $dir = Join-Path $env:ProgramData "IPBanSaaS"
+    $state = Join-Path $dir "firewall-before.json"
+    $act = @(Get-NetFirewallProfile -PolicyStore ActiveStore)
+    $before = [ordered]@{}
+    foreach ($p in $act) { $before[[string]$p.Name] = ("$($p.Enabled)" -eq "True") }
+    $o.before = $before
+    $off = @(foreach ($k in @($before.Keys)) { if (-not $before[$k]) { $k } })
+    if ($off.Count -eq 0) { $o.rule = "-"; $o.changed = ""; $o.after = $before; $o.ok = $true; throw "__NADA__" }
+    # Pre-checks (nada alterado se falhar): ligar nao pode cortar a saida do agent
+    $blockOut = @($act | Where-Object { "$($_.DefaultOutboundAction)" -eq "Block" } | ForEach-Object { [string]$_.Name })
+    if ($blockOut.Count -gt 0) { throw "saida padrao Block em $($blockOut -join ','): ligar cortaria o agent; nada alterado" }
+    $outRules = @(Get-NetFirewallRule -Direction Outbound -Action Block -Enabled True -PolicyStore ActiveStore -ErrorAction SilentlyContinue)
+    if ($outRules.Count -gt 0) { throw "$($outRules.Count) regra(s) de SAIDA Block ativas ($((@($outRules | Select-Object -First 3 | ForEach-Object { $_.DisplayName })) -join '; ')): passariam a valer; nada alterado" }
+    $tp = @(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName FirewallProduct -ErrorAction SilentlyContinue | Where-Object { $_.displayName -notmatch "Windows" } | ForEach-Object { $_.displayName })
+    if ($tp.Count -gt 0) { throw "firewall de terceiro ativo ($($tp -join '; ')): nao ligar o do Windows junto; nada alterado" }
+    # Estado original: so na 1a vez, escrita atomica, pasta so SYSTEM+Administradores
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    & icacls.exe $dir /inheritance:r /grant "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
+    $had = @(Get-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue).Count -gt 0
+    $valid = $false
+    $wroteState = $false
+    if (Test-Path -LiteralPath $state) { try { $valid = [bool](Get-Content -LiteralPath $state -Raw | ConvertFrom-Json).profiles } catch { } }
+    # O canal mata o PowerShell aos 30s: ligar + testar + desfazer precisa caber no que sobra
+    if ($sw.Elapsed.TotalSeconds -gt 15) { throw ("checagens levaram {0:N0}s (limite 15s antes de ligar); nada alterado" -f $sw.Elapsed.TotalSeconds) }
+    if (-not $valid) {
+        $wroteState = $true
+        $tmp = "$state.tmp"
+        [ordered]@{ profiles = $before; ruleCreatedByUs = (-not $had); at = (Get-Date).ToString("o") } |
+            ConvertTo-Json -Compress | Set-Content -LiteralPath $tmp -Encoding UTF8
+        Move-Item -LiteralPath $tmp -Destination $state -Force
+    }
+    # Regra Allow da rede interna SO nos perfis que estavam desligados (nao afrouxa perfil ja ligado)
+    $prof = $off -join ","
+    $curProf = $null
+    if ($had) {
+        # Uniao com o escopo atual: nunca tira o Allow de um perfil que uma execucao anterior ja ligou
+        $curProf = [string](Get-NetFirewallRule -Name $rule).Profile
+        $newProf = if ($curProf -match "Any") { "Any" } else { ((@($curProf -split ",\s*") + $off) | Where-Object { $_ } | Sort-Object -Unique) -join "," }
+        Set-NetFirewallRule -Name $rule -Profile $newProf -Enabled True
+        $o.rule = "ja existia (perfis $newProf)"
+    }
+    else {
+        New-NetFirewallRule -Name $rule -DisplayName "IPBanSaaS - libera entrada da rede interna" `
+            -Direction Inbound -Action Allow -Profile $prof -RemoteAddress @(__NETS__) | Out-Null
+        $o.rule = "criada (perfis $prof)"
+    }
+    Set-NetFirewallProfile -Profile $off -Enabled True
+    $o.changed = $prof
+    # Conferencia de saida: TCP ao servidor do agent; falhou -> desfaz na hora
+    $c = New-Object Net.Sockets.TcpClient
+    $okNet = $false
+    try { $okNet = $c.ConnectAsync("__HOST__", 443).Wait(6000) -and $c.Connected } catch { } finally { $c.Close() }
+    if (-not $okNet) {
+        Set-NetFirewallProfile -Profile $off -Enabled False
+        if ($had) { Set-NetFirewallRule -Name $rule -Profile $curProf -ErrorAction SilentlyContinue }
+        else { Remove-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue }
+        if ($wroteState) { Remove-Item -LiteralPath $state -Force -ErrorAction SilentlyContinue }
+        throw "sem saida TCP para __HOST__:443 depois de ligar; DESFEITO (perfis $prof desligados de novo)"
+    }
+    $after = [ordered]@{}
+    foreach ($p in @(Get-NetFirewallProfile -PolicyStore ActiveStore)) { $after[[string]$p.Name] = ("$($p.Enabled)" -eq "True") }
+    $o.after = $after
+    $still = @(foreach ($k in @($after.Keys)) { if (-not $after[$k]) { $k } })
+    if ($still.Count -gt 0) { $o.error = "continua desligado no ActiveStore: $($still -join ',') (GPO?)" } else { $o.ok = $true }
+} catch { if ($_.Exception.Message -ne "__NADA__") { $o.ok = $false; $o.error = $_.Exception.Message } }
+"FW " + ($o | ConvertTo-Json -Compress -Depth 3)
+'@
+    $fwBack = @'
+$o = [ordered]@{ ok = $false }
+try {
+    $ErrorActionPreference = "Stop"
+    $rule = "__RULE__"
+    $state = Join-Path $env:ProgramData "IPBanSaaS\firewall-before.json"
+    if (-not (Test-Path -LiteralPath $state)) { throw "sem firewall-before.json: FirewallOn nunca rodou aqui; nada alterado" }
+    $s = Get-Content -LiteralPath $state -Raw | ConvertFrom-Json
+    $o.before = $s.profiles
+    $restore = @(foreach ($n in "Domain", "Private", "Public") { if ($s.profiles.$n -eq $false) { $n } })
+    if ($restore.Count -gt 0) { Set-NetFirewallProfile -Profile $restore -Enabled False }
+    $o.changed = ($restore -join ",")
+    if ($s.ruleCreatedByUs -eq $true) { Remove-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue; $o.rule = "removida" }
+    else { $o.rule = "mantida (existia antes)" }
+    Rename-Item -LiteralPath $state -NewName ("firewall-before.restored-{0}.json" -f (Get-Date -Format "yyyyMMdd-HHmmss"))
+    $after = [ordered]@{}
+    foreach ($p in @(Get-NetFirewallProfile -PolicyStore ActiveStore)) { $after[[string]$p.Name] = ("$($p.Enabled)" -eq "True") }
+    $o.after = $after
+    $o.ok = $true
+} catch { $o.error = $_.Exception.Message }
+"FW " + ($o | ConvertTo-Json -Compress -Depth 3)
+'@
+    $nets = ($FwInternal | ForEach-Object { '"' + $_ + '"' }) -join ","
+    $agentHost = ([Uri]$ServidorURL).Host
+    $remote = $(if ($Action -eq "FirewallOn") { $fwOn } else { $fwBack }).Replace("__RULE__", $FwRuleName).Replace("__NETS__", $nets).Replace("__HOST__", $agentHost)
+    $res = Invoke-RemoteMany $targets $remote $Throttle
+    function Format-Fw($h) {
+        if (-not $h) { return "?" }
+        return (@(foreach ($n in "Domain", "Private", "Public") { "{0}={1}" -f $n.Substring(0, 3), $(if ($h.$n -eq $true) { "on" } elseif ($h.$n -eq $false) { "off" } else { "?" }) }) -join " ")
+    }
+    $rows = foreach ($t in $targets) {
+        $r = $res[$t.Id]
+        $j = Get-TaggedJson $r.Output "FW"
+        if (-not $j) {
+            [void]$pending.Add([pscustomobject]@{ M = $t; Why = $(if ($r.Error) { $r.Error } else { "saida sem linha FW" }) })
+            continue
+        }
+        [pscustomobject]@{
+            Hostname = $t.Hostname; Loja = $t.StoreKey; Antes = Format-Fw $j.before; Depois = Format-Fw $j.after
+            Mudou = $(if ($j.changed) { $j.changed } else { "-" }); Regra = $j.rule
+            Result = $(if ($j.ok -eq $true) { "OK" } else { "ERRO: $($j.error)" })
+        }
+    }
+    $rows | Format-Table -AutoSize -Wrap | Out-String -Width 250 | Write-Host
+    $bad = @($rows | Where-Object { $_.Result -ne "OK" })
+    if ($bad.Count -gt 0) { Write-Host "com erro ($($bad.Count)): $(($bad | ForEach-Object { $_.Hostname }) -join ', ')" -ForegroundColor Red }
+    Write-Host ("OK: {0} de {1} alvos" -f @($rows | Where-Object { $_.Result -eq "OK" }).Count, $targets.Count) -ForegroundColor Green
+    Write-DecisionLog $(if ($Action -eq "FirewallOn") { "liga Firewall do Windows (perfis desligados) + regra $FwRuleName liberando rede interna; estado original em ProgramData\IPBanSaaS\firewall-before.json" } else { "rollback do FirewallOn a partir do firewall-before.json" })
     Show-Pending
     return
 }
