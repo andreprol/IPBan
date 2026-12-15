@@ -150,8 +150,8 @@ Resultado 15/12/2026:
   disparado/conferido em 60. Status ~17:45: **59 OK** (servicos Running/Automatic, override
   false/false, GlobalBlacklist ativa -- lojas 24 IPs, EC 2565 --, heartbeat e lista aplicada).
 - Pendentes: SERGIO (apta, instalacao nao disparou -- `-Hostname '^S.RGIO$' -Action Install`),
-  PNANDO-ESC (IPBan sem regras: firewall off, RDP nao verificavel; ja fora do EC --
-  `-Hostname '^PNANDO-ESC$' -Action FirewallOn`), offline Cozinha-ASS/RH-ESC/SECRETARIA-ESC/NUTRIGAV
+  PNANDO-ESC dispensada (ambiente domestico, decisao do Andre 15/12: fica sem firewall, nao
+  tratar), offline Cozinha-ASS/RH-ESC/SECRETARIA-ESC/NUTRIGAV
   (rodar o Rollout de novo), RDPGuard KIONE-ESC/PAM-ESC/WIN-RS6C9BGDIJ5 (troca a desenhar),
   TERM/BOH (decisao do Aloha).
 - pfSense: ruleset das 10 lojas voltou a carregar 15/12 (Delirio 78ec8481 + correcao manual);
