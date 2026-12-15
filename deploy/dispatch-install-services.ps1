@@ -81,6 +81,16 @@
                  C:\ProgramData\IPBanSaaS\wsc-kaspersky-removido-<data>.json + reg export do Provider da WSC
                  (nao ha restauracao automatica). Rodar o FirewallOn em seguida: sem a entrada, o Windows
                  passa a avisar Firewall desligado.
+      Rollout    UM comando por lote, em 4 etapas (chama este script por etapa):
+                 1) Inventory; 2) KasperskyWscClean onde ha firewall orfao do Kaspersky;
+                 3) FirewallOn onde ha perfil desligado -- o RDP publicado (so EC:
+                 ec.delirio.com.br:<porta do registro>) e testado DESTE PC antes e depois;
+                 respondia e parou -> FirewallRollback na hora naquela maquina;
+                 4) Install -SkipInstalled (pula quem ja tem IPBan+Companion rodando;
+                 fora: maquinas com RDPGuard e disco C: < 1 GB). Resumo no fim.
+                 Maquina do EC com RDP que nao da pra verificar deste PC fica FORA do FirewallOn.
+                 Ex.: -All -Action Rollout -ExcludeHostname 'BOH|^TERM'  ou  -Location gavea.
+    -SkipInstalled (Install): nao reinstala quem ja tem token e servicos rodando.
     -ExcludeHostname <regex>: tira da selecao (ex.: 'BOH|^TERM' deixa Aloha de fora).
 
     -DryRun: lista alvos, exclusoes, loja de cada um e os passos, SEM rede alem do
@@ -107,7 +117,7 @@ param(
     [Parameter(Mandatory, ParameterSetName = "Hostname")][string]$Hostname,
     [Parameter(Mandatory, ParameterSetName = "Location")][string]$Location,
     [Parameter(Mandatory, ParameterSetName = "All")][switch]$All,
-    [ValidateSet("Inventory", "Install", "Status", "Uninstall", "SetCentralUrl", "FirewallOn", "FirewallRollback", "KasperskyProbe", "KasperskyWscClean")][string]$Action = "Install",
+    [ValidateSet("Inventory", "Install", "Status", "Uninstall", "SetCentralUrl", "FirewallOn", "FirewallRollback", "KasperskyProbe", "KasperskyWscClean", "Rollout")][string]$Action = "Install",
     # Regex: hostnames que saem da selecao (vale para qualquer acao)
     [string]$ExcludeHostname,
     [switch]$BohFirst,
@@ -116,6 +126,13 @@ param(
     [ValidateRange(1, 1000)][int]$Max,
     # Recadastra (gira o token) mesmo se o Companion ja tiver token funcionando
     [switch]$Reenroll,
+    # Install: pula maquina com token + servicos IPBan e IPBanCompanion rodando (o Rollout usa).
+    # Sem ele o Install reinstala/atualiza quem ja tem (e assim que se atualiza a versao).
+    [switch]$SkipInstalled,
+    # Filtro extra por id do Delirio (o Rollout usa com -All para repassar subconjuntos)
+    [string[]]$MachineId,
+    # Inventory: caminho exato do CSV (o Rollout passa, pra nao ler o CSV de outra execucao)
+    [string]$InventoryOut,
     [switch]$DryRun,
     # So com -DryRun: resposta falsa de /api/machines (array JSON) pra testar offline
     [string]$MachinesJsonPath,
@@ -178,7 +195,7 @@ function Write-Section([string]$t) { Write-Host ""; Write-Host "== $t ==" -Foreg
 # ---------------------------------------------------------------------------
 # 0. Parametros
 if ($PSCmdlet.ParameterSetName -ne "Hostname" -and -not $PSBoundParameters.ContainsKey("Action")) {
-    throw "com -Location/-All informe -Action explicitamente (Inventory, Install, Status, Uninstall, SetCentralUrl, FirewallOn, FirewallRollback, KasperskyProbe, KasperskyWscClean)"
+    throw "com -Location/-All informe -Action explicitamente (Inventory, Install, Status, Uninstall, SetCentralUrl, FirewallOn, FirewallRollback, KasperskyProbe, KasperskyWscClean, Rollout)"
 }
 if ($MachinesJsonPath -and -not $DryRun) { throw "-MachinesJsonPath so vale com -DryRun (ids falsos nunca vao pra API)" }
 if ($Action -eq "SetCentralUrl" -and -not $CentralUrl) { throw "-CentralUrl obrigatorio com -Action SetCentralUrl" }
@@ -198,6 +215,170 @@ if ($PSCmdlet.ParameterSetName -eq "Location") {
     $n = ConvertTo-NormName $Location
     $locationStore = $Stores | Where-Object { $_.Norm -eq $n -or $_.Key -eq $n -or $_.Key -eq ($n -replace ' ', '_') } | Select-Object -First 1
     if (-not $locationStore) { throw "-Location '$Location' nao e uma loja. Lojas: $(($Stores | ForEach-Object { $_.Key }) -join ', ')" }
+}
+
+# --- Rollout --------------------------------------------------------------------
+# Um comando por lote (pedido do Andre 15/12/2026: "uma a uma so termino ano que vem").
+# Orquestra as acoes que ja existem, chamando este mesmo script por etapa:
+#   1 Inventory (so leitura) -> deploy\inventory-<data>.csv
+#   2 KasperskyWscClean nas que tem registro de firewall do Kaspersky
+#   3 FirewallOn nas que tem perfil desligado; antes/depois testa DESTE PC o RDP
+#     publicado (so EC publica RDP, decisao 15/12/2026); respondia antes e parou ->
+#     FirewallRollback naquela maquina
+#   4 Install -SkipInstalled (pula quem ja tem IPBan+Companion rodando); fora: RDPGuard
+#     (trocar depois de validar) e disco C: < 1 GB
+# Maquina que nao respondeu ao Inventory fica de fora de tudo (rodar de novo depois).
+$RdpPublicHost = @{ escritorio_central = "ec.delirio.com.br" }
+function Test-TcpPort([string]$h, [int]$port, [int]$ms = 3000) {
+    $cl = New-Object Net.Sockets.TcpClient
+    try {
+        $iar = $cl.BeginConnect($h, $port, $null, $null)
+        if (-not $iar.AsyncWaitHandle.WaitOne($ms)) { return $false }
+        $cl.EndConnect($iar); return $true
+    } catch { return $false } finally { $cl.Close() }
+}
+if ($Action -eq "Rollout") {
+    if ($Reenroll) { throw "-Reenroll nao vale com Rollout (gira token de todo mundo); use -Action Install -Reenroll por maquina" }
+    $base = @{ ServidorURL = $ServidorURL; StorageAccount = $StorageAccount; Container = $Container; AdminSecretPath = $AdminSecretPath
+        KeyVault = $KeyVault; KeyVaultSecret = $KeyVaultSecret; Throttle = $Throttle; CentralBaseUrl = $CentralBaseUrl; PackageDir = $PackageDir }
+    if ($CompanionDir) { $base.CompanionDir = $CompanionDir }
+    # -ExcludeHostname vai pra TODA etapa (defesa extra alem do -MachineId)
+    if ($ExcludeHostname) { $base.ExcludeHostname = $ExcludeHostname }
+    $sel = @{}
+    switch ($PSCmdlet.ParameterSetName) { "Hostname" { $sel.Hostname = $Hostname } "Location" { $sel.Location = $Location } "All" { $sel.All = $true } }
+    if ($BohFirst) { $sel.BohFirst = $true }
+    if ($PSBoundParameters.ContainsKey("Max")) { $sel.Max = $Max }
+    if ($PSBoundParameters.ContainsKey("MachineId")) { $sel.MachineId = $MachineId }
+    $stageOk = [ordered]@{}
+    function Invoke-Stage([string]$title, [string]$act, [hashtable]$extra) {
+        Write-Host ""
+        Write-Host ("#" * 78) -ForegroundColor Magenta
+        Write-Host "# ROLLOUT -- $title" -ForegroundColor Magenta
+        Write-Host ("#" * 78) -ForegroundColor Magenta
+        $a = $base.Clone()
+        foreach ($k in $extra.Keys) { $a[$k] = $extra[$k] }
+        $a.Action = $act
+        $res = $true
+        try { & $PSCommandPath @a } catch { Write-Host "etapa '$title' falhou: $($_.Exception.Message)" -ForegroundColor Red; $res = $false }
+        $stageOk[$title] = $res
+        return $res
+    }
+    function Get-Ids($rows) {
+        $ids = @($rows | ForEach-Object { "$($_.Id)".Trim() } | Where-Object { $_ })
+        $g = [guid]::Empty
+        if (@($ids | Where-Object { -not [guid]::TryParse($_, [ref]$g) }).Count -or $ids.Count -ne @($rows).Count) { throw "Rollout: linha do inventario sem Id valido; nada mais foi feito" }
+        return , $ids
+    }
+    if ($DryRun) {
+        $a = $sel.Clone(); $a.DryRun = $true
+        if ($MachinesJsonPath) { $a.MachinesJsonPath = $MachinesJsonPath }
+        $null = Invoke-Stage "alvos (dry run do Inventory)" "Inventory" $a
+        Write-Section "ROLLOUT -- etapas (DRY RUN, nada executado)"
+        Write-Host "  1 Inventory (so leitura) nos alvos acima -> deploy\inventory-rollout-<data>.csv"
+        Write-Host "  2 KasperskyWscClean nas que tiverem firewall do Kaspersky registrado na WSC"
+        Write-Host "  3 FirewallOn nas com perfil desligado; RDP publicado ($(($RdpPublicHost.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', ')) testado deste PC"
+        Write-Host "     antes (3 tentativas) e depois; nao verificavel (nao responde antes, porta invalida, ou este PC na LAN"
+        Write-Host "     da loja) -> fica FORA do FirewallOn; respondia e parou -> FirewallRollback e reteste"
+        Write-Host "  4 Install -SkipInstalled nas que responderam (fora: com RDPGuard, disco C: < 1 GB)"
+        return
+    }
+
+    # 1 Inventario (CSV com nome proprio desta execucao)
+    $invPath = Join-Path $PSScriptRoot ("inventory-rollout-{0}-{1}.csv" -f (Get-Date -Format "yyyyMMdd-HHmmss"), $PID)
+    $a1 = $sel.Clone(); $a1.InventoryOut = $invPath
+    $null = Invoke-Stage "1/4 inventario (so leitura)" "Inventory" $a1
+    if (-not (Test-Path -LiteralPath $invPath)) { throw "Rollout: o inventario nao gerou $invPath; nada mais foi feito" }
+    $inv = @(Import-Csv -LiteralPath $invPath)
+    $ok = @($inv | Where-Object { "$($_.Respondeu)" -eq "True" })
+    $noResp = @($inv | Where-Object { "$($_.Respondeu)" -ne "True" })
+    if ($ok.Count -eq 0) { Write-Host "Rollout: nenhuma maquina respondeu ao inventario; nada mais foi feito" -ForegroundColor Yellow; return }
+    $null = Get-Ids $ok
+
+    # 2 Kaspersky orfao
+    $kav = @($ok | Where-Object { "$($_.FwTerceiro)" -match 'Kaspersky' })
+    if ($kav.Count) { $null = Invoke-Stage "2/4 limpeza do firewall orfao do Kaspersky ($($kav.Count))" "KasperskyWscClean" @{ All = $true; MachineId = (Get-Ids $kav) } }
+    else { Write-Section "ROLLOUT -- 2/4 limpeza Kaspersky: nenhuma maquina precisa" }
+
+    # 3 Firewall + RDP
+    $fwRows = @($ok | Where-Object { "$($_.FwDomain)" -eq "False" -or "$($_.FwPrivate)" -eq "False" -or "$($_.FwPublic)" -eq "False" })
+    $rdpChk = @(); $rdpSkip = @(); $cut = @(); $fwGo = @()
+    if ($fwRows.Count) {
+        # Este PC na LAN de uma loja com RDP publicado: o teste passaria pela regra de rede
+        # interna (NAT reflection) e daria "OK" falso -> nao verificavel.
+        $myIps = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { $_.IPAddress })
+        # Porta do registro so serve de porta publicada se for unica na loja e nao a 3389
+        # padrao (NAT 456xx -> 3389, ou duas maquinas na mesma porta, cairia em outra maquina).
+        $portCount = @{}
+        foreach ($row in $ok) { if ($RdpPublicHost[$row.StoreKey] -and "$($row.RdpPort)" -match '^\d+$') { $k = "$($row.StoreKey):$($row.RdpPort)"; $portCount[$k] = 1 + [int]$portCount[$k] } }
+        foreach ($row in $fwRows) {
+            $h = $RdpPublicHost[$row.StoreKey]
+            if (-not $h -or "$($row.RdpOn)" -eq "False") { $fwGo += $row; continue }
+            $lanPrefixes = @(("$($row.IPv4)" -split ' ') | Where-Object { $_ -match '^(10|172|192\.168)\.' } | ForEach-Object { $_ -replace '\.\d+$', '.' })
+            $why = $null
+            if ("$($row.RdpOn)" -ne "True") { $why = "estado do RDP desconhecido ('$($row.RdpOn)')" }
+            elseif ("$($row.RdpPort)" -notmatch '^\d+$') { $why = "porta RDP '$($row.RdpPort)' invalida" }
+            elseif ("$($row.RdpPort)" -eq "3389") { $why = "porta 3389 padrao: porta publicada desconhecida" }
+            elseif ($portCount["$($row.StoreKey):$($row.RdpPort)"] -gt 1) { $why = "porta $($row.RdpPort) repetida em outra maquina da loja" }
+            elseif (@($myIps | Where-Object { $ip = $_; @($lanPrefixes | Where-Object { $ip.StartsWith($_) }).Count }).Count) { $why = "este PC esta na LAN da loja ($($lanPrefixes -join ',')*): teste daria OK falso" }
+            else {
+                $port = [int]$row.RdpPort; $antes = $false
+                for ($i = 0; $i -lt 3 -and -not $antes; $i++) { $antes = Test-TcpPort $h $port; if (-not $antes) { Start-Sleep -Seconds 2 } }
+                if (-not $antes) { $why = "$h`:$port nao respondia antes (3 tentativas)" }
+                else { $rdpChk += [pscustomobject]@{ Id = $row.Id; Hostname = $row.Hostname; Host = $h; Port = $port; Depois = $null; Volta = $null } }
+            }
+            if ($why) { $rdpSkip += [pscustomobject]@{ Hostname = $row.Hostname; Why = $why } }
+        }
+        if ($rdpSkip.Count) {
+            Write-Section "ROLLOUT -- FORA do FirewallOn: RDP publicado nao verificavel deste PC ($($rdpSkip.Count))"
+            $rdpSkip | ForEach-Object { Write-Host ("  - {0}: {1}" -f $_.Hostname, $_.Why) -ForegroundColor Yellow }
+        }
+        # 3a: primeiro so as com RDP publicado, em lote proprio -> teste -> rollback na hora
+        if ($rdpChk.Count) {
+            $null = Invoke-Stage "3a/4 firewall do Windows -- com RDP publicado ($($rdpChk.Count))" "FirewallOn" @{ All = $true; MachineId = (Get-Ids $rdpChk); Max = 1000 }
+            foreach ($x in $rdpChk) {
+                $x.Depois = Test-TcpPort $x.Host $x.Port
+                if (-not $x.Depois) { Start-Sleep -Seconds 3; $x.Depois = Test-TcpPort $x.Host $x.Port }
+            }
+            $cut = @($rdpChk | Where-Object { -not $_.Depois })
+            if ($rdpChk.Count) {
+                Write-Section "ROLLOUT -- RDP publicado, testado deste PC"
+                $rdpChk | ForEach-Object { Write-Host ("  {0,-20} {1}:{2}  antes=True depois={3}" -f $_.Hostname, $_.Host, $_.Port, $_.Depois) -ForegroundColor $(if (-not $_.Depois) { "Red" } else { "Gray" }) }
+            }
+            if ($cut.Count) {
+                Write-Host "RDP externo parou depois do FirewallOn em $(($cut | ForEach-Object { $_.Hostname }) -join ', '): desfazendo o firewall nelas" -ForegroundColor Red
+                $null = Invoke-Stage "3a desfazer firewall onde o RDP parou ($($cut.Count))" "FirewallRollback" @{ All = $true; MachineId = (Get-Ids $cut); Max = 1000 }
+                foreach ($x in $cut) {
+                    $x.Volta = Test-TcpPort $x.Host $x.Port
+                    if (-not $x.Volta) { Start-Sleep -Seconds 3; $x.Volta = Test-TcpPort $x.Host $x.Port }
+                    if ($x.Volta) { Write-Host "  $($x.Hostname): RDP voltou depois do rollback" -ForegroundColor Green }
+                    else { Write-Host "  $($x.Hostname): RDP CONTINUA FORA depois do rollback -- verificar ja" -ForegroundColor Red }
+                }
+            }
+        }
+        if ($fwGo.Count) { $null = Invoke-Stage "3b/4 firewall do Windows -- demais ($($fwGo.Count))" "FirewallOn" @{ All = $true; MachineId = (Get-Ids $fwGo); Max = 1000 } }
+    } else { Write-Section "ROLLOUT -- 3/4 firewall: todos os perfis ja ligados" }
+
+    # 4 IPBan
+    $rg = @($ok | Where-Object { $_.RDPGuard -and "$($_.RDPGuard)" -ne "nao" })
+    $lowDisk = @($ok | Where-Object { "$($_.Motivo)" -match 'disco C: < 1 GB' })
+    $skipIds = @($rg + $lowDisk | ForEach-Object { $_.Id })
+    $inst = @($ok | Where-Object { $skipIds -notcontains $_.Id })
+    if ($inst.Count) { $null = Invoke-Stage "4/4 IPBan ($($inst.Count), pula quem ja tem)" "Install" @{ All = $true; MachineId = (Get-Ids $inst); Max = 1000; SkipInstalled = $true } }
+
+    Write-Section "ROLLOUT -- resumo"
+    Write-Host "  inventario: $invPath"
+    Write-Host "  responderam: $($ok.Count) | Kaspersky: $($kav.Count) | FirewallOn tentado: $($fwGo.Count + $rdpChk.Count) | IPBan disparado/conferido: $($inst.Count)"
+    foreach ($k in $stageOk.Keys) { if (-not $stageOk[$k]) { Write-Host "  ETAPA FALHOU: $k (ver acima)" -ForegroundColor Red } }
+    if ($rdpSkip.Count) { Write-Host "  firewall NAO ligado (RDP nao verificavel): $(($rdpSkip | ForEach-Object { $_.Hostname }) -join ', ')" -ForegroundColor Yellow }
+    if ($cut.Count) {
+        Write-Host "  RDP parou, firewall desfeito: $(($cut | ForEach-Object { "$($_.Hostname)[RDP $(if ($_.Volta) { 'voltou' } else { 'CONTINUA FORA' })]" }) -join ', ')" -ForegroundColor Red
+    }
+    Write-Host "  onde o FirewallOn recusou (ver Pendentes da etapa 3) ou nao rodou, o IPBan fica instalado mas so bloqueia quando o firewall for ligado" -ForegroundColor Yellow
+    if ($rg.Count) { Write-Host "  com RDPGuard (IPBan NAO instalado; trocar depois): $(($rg | ForEach-Object { $_.Hostname }) -join ', ')" -ForegroundColor Yellow }
+    if ($lowDisk.Count) { Write-Host "  disco C: < 1 GB (IPBan NAO instalado): $(($lowDisk | ForEach-Object { $_.Hostname }) -join ', ')" -ForegroundColor Yellow }
+    if ($noResp.Count) { Write-Host "  nao responderam ao inventario (nada feito; rodar o Rollout de novo): $(($noResp | ForEach-Object { "$($_.Hostname) [$($_.Motivo)]" }) -join ', ')" -ForegroundColor Yellow }
+    Write-Host "  a instalacao roda em segundo plano (~2 min por maquina); conferir com -Action Status na mesma selecao" -ForegroundColor Cyan
+    return
 }
 
 # 1. Maquinas (UTF-8 explicito: a localidade tem acento)
@@ -226,6 +407,13 @@ switch ($PSCmdlet.ParameterSetName) {
     "Hostname" { $matched = @($fleet | Where-Object { $_.Hostname -match $Hostname }) }
     "Location" { $matched = @($fleet | Where-Object { $_.StoreKey -eq $locationStore.Key }) }
     "All"      { $matched = $fleet }
+}
+if ($PSBoundParameters.ContainsKey("MachineId")) {
+    # Lista vazia/invalida NUNCA vira "sem filtro" (seria a frota inteira)
+    $mids = @($MachineId | Where-Object { "$_".Trim() })
+    $g = [guid]::Empty
+    if ($mids.Count -eq 0 -or @($mids | Where-Object { -not [guid]::TryParse("$_", [ref]$g) }).Count) { throw "-MachineId vazio ou com id que nao e UUID; nada feito" }
+    $matched = @($matched | Where-Object { $mids -contains $_.Id })
 }
 $excluded = @(); $eligible = @()
 if ($ExcludeHostname) {
@@ -1132,7 +1320,7 @@ if (Get-Command Get-NetTCPConnection) {
             RdpOn = $null; RdpPort = $null; RdpListen = $null; IPv4 = $null; Apto = "pendente"; Motivo = $p.Why
         })
     }
-    $csv = Join-Path $PSScriptRoot ("inventory-{0}.csv" -f (Get-Date -Format "yyyyMMdd-HHmmss"))
+    $csv = if ($InventoryOut) { $InventoryOut } else { Join-Path $PSScriptRoot ("inventory-{0}.csv" -f (Get-Date -Format "yyyyMMdd-HHmmss")) }
     $rows | Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding UTF8
     Write-Section "Inventario: $csv"
     $rows | Where-Object { $_.Respondeu } | Format-Table Hostname, StoreKey, FwDomain, FwPrivate, FwPublic, FwTerceiro, FreeGB_C, RamGB, IPBan, RDPGuard, RdpPort, RdpListen, Apto -AutoSize | Out-String -Width 280 | Write-Host
@@ -1170,11 +1358,16 @@ if (-not $exe) { foreach ($d in $cands) { if (Test-Path (Join-Path $d "Companion
 if ($exe) {
     $r.companion = $exe
     $cfg = Join-Path (Split-Path $exe) "appsettings.json"
-    if (Test-Path $cfg) { $t = (Get-Content $cfg -Raw | ConvertFrom-Json).CompanionAgent.ApiToken; if ("$t".Trim()) { $r.token = $true } }
+    if (Test-Path $cfg) {
+        $cj = Get-Content $cfg -Raw | ConvertFrom-Json
+        $t = $cj.CompanionAgent.ApiToken; if ("$t".Trim()) { $r.token = $true }
+        $r.central = "$($cj.CompanionAgent.CentralServerBaseUrl)".Trim().TrimEnd('/')
+    }
     if (-not $r.token -and [Environment]::GetEnvironmentVariable("COMPANIONAGENT_APITOKEN", "Machine")) { $r.token = $true }
 }
 $tk = Get-ScheduledTask -TaskName "IPBanSaaS-InstallServices"
 if ($tk -and $tk.State -eq "Running") { $r.taskRunning = $true }
+$r.svcOk = ("$((Get-Service -Name IPBan).Status)" -eq "Running") -and ("$((Get-Service -Name IPBanCompanion).Status)" -eq "Running")
 "PRB " + ($r | ConvertTo-Json -Compress)
 '@.Replace("__COMPANION_DIR__", "$CompanionDir")
 
@@ -1288,17 +1481,21 @@ try {
     $probe = @{}
     $work = @()
     if ($Action -eq "Install") {
+        $skipInst = @()
         Write-Section "Sondagem ($($targets.Count))"
         $pr = Invoke-RemoteMany $targets $ProbeScript $Throttle
         foreach ($t in $targets) {
             $j = Get-TaggedJson $pr[$t.Id].Output "PRB"
             if (-not $j) { [void]$pending.Add([pscustomobject]@{ M = $t; Why = "sondagem: $(if ($pr[$t.Id].Error) { $pr[$t.Id].Error } else { 'saida sem linha PRB' })" }); continue }
             if ($j.taskRunning) { [void]$pending.Add([pscustomobject]@{ M = $t; Why = "instalacao anterior ainda rodando" }); continue }
+            # So pula se tem token, servicos rodando E aponta pra este central (URL velha = reinstala)
+            if ($SkipInstalled -and -not $Reenroll -and $j.token -and $j.svcOk -and "$($j.central)" -eq $CentralBaseUrl.TrimEnd('/')) { $skipInst += $t.Hostname; continue }
             $probe[$t.Id] = $j
             $work += $t
             Write-Host ("  {0,-22} companion={1} token={2} -> {3}" -f $t.Hostname, $(if ($j.companion) { $j.companion } else { "nao" }), $j.token,
                 $(if (-not $j.token -or $Reenroll) { "cadastrar" } else { "mantem token" }))
         }
+        if ($skipInst.Count) { Write-Host "ja instalado, pulado (-SkipInstalled) ($($skipInst.Count)): $($skipInst -join ', ')" -ForegroundColor DarkGray }
     } else { $work = $targets }
     if ($work.Count -eq 0) { Write-Host "nenhum alvo para disparar" -ForegroundColor Yellow; Show-Pending; return }
 
