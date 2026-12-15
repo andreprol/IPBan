@@ -30,6 +30,28 @@ try {
     & dotnet publish CompanionAgent -c Release -r win-x64 --self-contained true -o $compDir
     if ($LASTEXITCODE -ne 0) { Fail "dotnet publish CompanionAgent falhou (exit $LASTEXITCODE)" }
 
+    # --- stray old publish output ---
+    # A leftover publish/ folder inside a project dir (e.g. CompanionAgent\publish\bruno-deploy,
+    # gitignored) is swept into the output as Content by the SDK's **/*.json glob and would be
+    # extracted on every machine. Drop it before zipping.
+    foreach ($d in @($ipbanDir, $compDir)) {
+        $stray = Join-Path $d 'publish'
+        if (Test-Path $stray) {
+            Remove-Item -Recurse -Force $stray
+            Write-Host "removido (sobra de publish antigo dentro do projeto): $stray"
+        }
+    }
+    # Only the root appsettings.json may ship: any other appsettings*.json (nested or
+    # appsettings.<env>.json) could carry a token or override the root config.
+    foreach ($d in @($ipbanDir, $compDir)) {
+        $rootDir = (Resolve-Path $d).Path.TrimEnd('\')
+        $extra = @(Get-ChildItem -Path $d -Recurse -File -Filter 'appsettings*.json' |
+            Where-Object { -not ($_.Name -eq 'appsettings.json' -and $_.DirectoryName -eq $rootDir) })
+        if ($extra.Count -gt 0) {
+            Fail ("appsettings*.json fora da raiz no pacote: " + (($extra | ForEach-Object { $_.FullName.Substring($rootDir.Length + 1) }) -join ', '))
+        }
+    }
+
     # --- IPBan: exe must exist; no override config allowed ---
     if (-not (Test-Path (Join-Path $ipbanDir 'DigitalRuby.IPBan.exe'))) {
         Fail 'DigitalRuby.IPBan.exe nao encontrado em publish\ipban-svc'

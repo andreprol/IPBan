@@ -249,10 +249,70 @@ function Remove-PrefixedFirewallRules {
 # Administradores. Raiz de C:\ herda "Authenticated Users: Modify" -- sem isso,
 # qualquer usuario da loja trocaria o exe e viraria SYSTEM. SIDs pra independer
 # de idioma: S-1-5-18 SYSTEM, S-1-5-32-544 Administradores, S-1-5-32-545 Usuarios.
+#
+# Dono vai pra Administradores (pasta e tudo dentro) ANTES das permissoes: dono
+# tem WRITE_DAC implicito, entao quem criou a pasta (ex.: usuario da loja criando
+# C:\IPBan antes da instalacao) poderia devolver a escrita pra si mesmo. Entradas
+# explicitas de outros SIDs na pasta (que /grant:r nao toca) sao removidas.
 function Protect-Dir([string]$dir) {
+    $out = & icacls.exe $dir /setowner "*S-1-5-32-544" /T /C /Q 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "icacls /setowner em $dir falhou ($LASTEXITCODE): $out" }
     $out = & icacls.exe $dir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" 2>&1
     if ($LASTEXITCODE -ne 0) { throw "icacls em $dir falhou ($LASTEXITCODE): $out" }
-    Write-Log "ACL endurecida em $dir (SYSTEM/Admins: total, Usuarios: leitura)"
+    Remove-ForeignAces $dir @("S-1-5-18", "S-1-5-32-544", "S-1-5-32-545")
+    Write-Log "ACL endurecida em $dir (dono: Admins; SYSTEM/Admins: total, Usuarios: leitura)"
+}
+
+# Remove do DACL explicito qualquer SID fora da lista (allow ou deny).
+function Remove-ForeignAces([string]$path, [string[]]$allowedSids) {
+    $acl = Get-Acl -LiteralPath $path
+    $foreign = @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) |
+        ForEach-Object { $_.IdentityReference.Value } | Where-Object { $allowedSids -notcontains $_ } | Select-Object -Unique)
+    foreach ($sid in $foreign) {
+        $out = & icacls.exe $path /remove "*$sid" 2>&1
+        if ($LASTEXITCODE -ne 0) { throw "icacls /remove $sid em $path falhou ($LASTEXITCODE): $out" }
+        Write-Log "ACL: entrada explicita de $sid removida de $path"
+    }
+}
+
+# Arquivo com segredo (appsettings.json com o token da maquina): sem heranca,
+# so SYSTEM e Administradores. Usuarios da loja nao leem.
+function Protect-SecretFile([string]$path) {
+    $out = & icacls.exe $path /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "icacls em $path falhou ($LASTEXITCODE): $out" }
+    Remove-ForeignAces $path @("S-1-5-18", "S-1-5-32-544")
+}
+
+# Itens da pasta que NAO sao deste script (o proprio .ps1 e o log podem estar la,
+# o dispatcher baixa o script em C:\IPBan).
+function Get-ForeignItems([string]$dir) {
+    if (-not (Test-Path -LiteralPath $dir)) { return @() }
+    $own = @()
+    if ($LogPath) { $own += [IO.Path]::GetFullPath($LogPath) }
+    if ($PSCommandPath) { $own += [IO.Path]::GetFullPath($PSCommandPath) }
+    return @(Get-ChildItem -LiteralPath $dir -Force | Where-Object { $own -notcontains $_.FullName })
+}
+
+# Instalacao do zero numa pasta que ja existe com conteudo que nao e nosso (ou que
+# e um junction/symlink): conteudo de origem desconhecida nao vira binario SYSTEM.
+# Move a pasta inteira pro lado e recomeca numa vazia. O log, se estava la, e
+# COPIADO de volta (arquivo novo, herda a ACL da pasta nova).
+function Move-AsideIfForeign([string]$dir) {
+    if (-not (Test-Path -LiteralPath $dir)) { return $null }
+    $isLink = [bool]((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)
+    $foreign = Get-ForeignItems $dir
+    if (-not $isLink -and $foreign.Count -eq 0) { return $null }
+    $aside = "$dir.preexisting-$(Get-Date -Format yyyyMMddHHmmss)"
+    if (Test-Path -LiteralPath $aside) { $aside += "-" + [guid]::NewGuid().ToString("N").Substring(0, 8) }
+    Move-Item -LiteralPath $dir -Destination $aside
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    $logFull = [IO.Path]::GetFullPath($LogPath)
+    $oldLog = Join-Path $aside (Split-Path $logFull -Leaf)
+    if ((Split-Path $logFull) -eq [IO.Path]::GetFullPath($dir).TrimEnd('\') -and (Test-Path -LiteralPath $oldLog)) {
+        Copy-Item -LiteralPath $oldLog -Destination $logFull
+    }
+    Write-Log "pasta pre-existente $dir (link=$isLink, $($foreign.Count) itens de origem desconhecida) movida pra $aside; instalando numa pasta vazia"
+    return $aside
 }
 
 function Test-ApiToken([string]$settingsPath) {
@@ -300,12 +360,22 @@ function Read-EnrollFile([string]$path) {
 # Grava UTF-8 sem BOM via temporario + troca: leitor nunca ve arquivo pela metade.
 # [NullString]::Value e nao $null: o PS 5.1 converte $null em "" pra parametro
 # string de metodo .NET e o File.Replace recusa "" como caminho de backup.
-function Write-Utf8FileAtomic([string]$path, [string]$text) {
+#
+# -Secret: nenhum instante com o conteudo legivel por Usuarios. O temporario e
+# fechado ANTES de receber o texto; o destino tambem, porque File.Replace mantem
+# a DACL do arquivo substituido.
+function Write-Utf8FileAtomic([string]$path, [string]$text, [switch]$Secret) {
     $tmp = "$path.$([guid]::NewGuid().ToString('N')).tmp"
     try {
+        if ($Secret) {
+            if (Test-Path -LiteralPath $path) { Protect-SecretFile $path }
+            [IO.File]::WriteAllText($tmp, "")
+            Protect-SecretFile $tmp
+        }
         [IO.File]::WriteAllText($tmp, $text, (New-Object Text.UTF8Encoding($false)))
         if (Test-Path -LiteralPath $path) { [IO.File]::Replace($tmp, $path, [NullString]::Value) }
         else { [IO.File]::Move($tmp, $path) }
+        if ($Secret) { Protect-SecretFile $path }
     } finally {
         if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
     }
@@ -550,6 +620,7 @@ try {
     if (-not $ipbanExe) { $ipbanExe = Join-Path $IpBanDir $IpBanExeName }
     $ipbanDirReal = Split-Path $ipbanExe
     $freshMarker = Join-Path $ipbanDirReal $FreshMarkerName
+    $ipbanExeExisted = Test-Path $ipbanExe
     # Do zero = nada do IPBan rodando nem registrado, e exe ausente (ou sobra de
     # uma instalacao do zero que falhou, marcada por $FreshMarkerName).
     $state.IpBanFresh = (-not $ipbanRunning) -and (-not $ipbanSvcExisted) -and
@@ -575,10 +646,12 @@ try {
     if (-not $state.CompanionFresh -and -not (Test-Path $companionExe)) { throw "CompanionAgent nao encontrado em $companionExe (use -CompanionDir)" }
     $companionDirReal = Split-Path $companionExe
     $settings = Join-Path $companionDirReal "appsettings.json"
-    if (-not $enroll) {
+    # Companion do zero: um appsettings.json que ja esteja na pasta e de origem
+    # desconhecida (a pasta vai pro lado no passo 2) -- nao vale como token.
+    if (-not $enroll -and -not $state.CompanionFresh) {
         if (Test-Path $settings) {
             if (-not (Test-ApiToken $settings)) { throw "ApiToken vazio em $settings (nem COMPANIONAGENT_APITOKEN de maquina) -- agent tomaria 401 pra sempre" }
-        } elseif (-not $state.CompanionFresh) {
+        } else {
             throw "appsettings.json ausente em $companionDirReal"
         }
     }
@@ -586,10 +659,14 @@ try {
     Write-Log "IPBan: $ipbanExe (solto=$($state.IpBanWasLoose), do zero=$($state.IpBanFresh))"
     Write-Log "Companion: $companionExe (solto=$($state.CompanionWasLoose), do zero=$($state.CompanionFresh))"
 
-    # 2. ACL antes de qualquer binario ser trocado, extraido ou registrado como servico
+    # 2. ACL antes de qualquer binario ser trocado, extraido ou registrado como servico.
+    # Do zero (exe ausente antes desta execucao): pasta ja existente com conteudo
+    # alheio vai pro lado. Instalacao existente (Bruno): so dono + ACL, nada movido.
+    if ($state.IpBanFresh -and -not $ipbanExeExisted) { [void](Move-AsideIfForeign $ipbanDirReal) }
     if (-not (Test-Path $ipbanDirReal)) { New-Item -ItemType Directory -Path $ipbanDirReal -Force | Out-Null }
     Protect-Dir $ipbanDirReal
     if ($state.IpBanFresh) { Set-Content -LiteralPath $freshMarker -Value (Get-Date -Format o) -Encoding ASCII }
+    if ($state.CompanionFresh) { [void](Move-AsideIfForeign $companionDirReal) }
     if (-not (Test-Path $companionDirReal)) { New-Item -ItemType Directory -Path $companionDirReal -Force | Out-Null }
     if (-not $companionDirReal.StartsWith($ipbanDirReal + "\", [StringComparison]::OrdinalIgnoreCase)) { Protect-Dir $companionDirReal }
 
@@ -604,7 +681,7 @@ try {
     if ($companionPkgGiven) {
         $stagingDir = Get-ValidatedPackage "CompanionAgent" $CompanionZipUrl $CompanionZipPath $CompanionZipSha256 $CompanionExeName @("CompanionAgent.dll", "CompanionAgent.runtimeconfig.json", "hostfxr.dll", "coreclr.dll")
     }
-    if (-not $enroll -and $state.CompanionFresh -and -not (Test-Path $settings)) {
+    if (-not $enroll -and $state.CompanionFresh) {
         # Companion do zero sem cadastro: o appsettings.json do pacote (sem token)
         # so serve se a maquina tiver COMPANIONAGENT_APITOKEN
         $pkgSettings = Join-Path $stagingDir "appsettings.json"
@@ -658,15 +735,22 @@ try {
             $backup = Join-Path $ipbanDirReal "_backup-companion-$(Get-Date -Format yyyyMMdd-HHmmss)"
             Copy-Item -Path $companionDirReal -Destination $backup -Recurse -Force
             $state.CompanionBackup = $backup
+            # copia do appsettings.json (com token) herdaria "Usuarios: leitura"
+            $backupSettings = Join-Path $backup "appsettings.json"
+            if (Test-Path -LiteralPath $backupSettings) { Protect-SecretFile $backupSettings }
             Write-Log "backup do CompanionAgent antigo em $backup"
             Copy-PackageFiles $stagingDir $companionDirReal @("appsettings.json")
             Write-Log "binarios novos copiados (appsettings.json preservado)"
         }
     }
     if ($newSettingsJson) {
-        Write-Utf8FileAtomic $settings $newSettingsJson
+        Write-Utf8FileAtomic $settings $newSettingsJson -Secret
         Write-Log "appsettings.json do Companion com o cadastro (CentralServerBaseUrl=$($enroll.CentralUrl), IpBanDirectory=$ipbanDirReal; token nao registrado em log)"
+    } elseif (Test-Path -LiteralPath $settings) {
+        # sem cadastro o arquivo nao muda, mas o token dentro dele tambem e segredo
+        Protect-SecretFile $settings
     }
+    if (Test-Path -LiteralPath $settings) { Write-Log "appsettings.json do Companion restrito a SYSTEM/Administradores" }
     Register-AgentService $CompanionService "IPBan Companion" "IPBan SaaS - heartbeat e comandos ban/unban do servidor central" $companionExe
     $companionPid = Start-SvcSafe $CompanionService
 
@@ -686,6 +770,13 @@ try {
         Get-ChildItem -Path $ipbanDirReal -Directory -Filter "_backup-companion-*" |
             Sort-Object Name -Descending | Select-Object -Skip $KeepBackups |
             ForEach-Object { Remove-Item $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+        # backups de execucoes anteriores a esta regra tem o token legivel por Usuarios
+        Get-ChildItem -Path $ipbanDirReal -Directory -Filter "_backup-companion-*" | ForEach-Object {
+            $bs = Join-Path $_.FullName "appsettings.json"
+            if (Test-Path -LiteralPath $bs) {
+                try { Protect-SecretFile $bs } catch { Write-Log "aviso: ACL do backup ${bs}: $($_.Exception.Message)" }
+            }
+        }
     }
     if (Test-Path -LiteralPath $freshMarker) { Remove-Item -LiteralPath $freshMarker -Force }
 

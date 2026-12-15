@@ -16,7 +16,9 @@
 
     Cenarios novos (instalador rodado via powershell.exe 5.1, como na frota):
       E. instalacao do zero (sem IPBan/Companion): pacotes via URL file:// + SHA256,
-         cadastro aplicado, override criado, EnrollFile e URLs apagados
+         cadastro aplicado, override criado, EnrollFile e URLs apagados; pastas
+         pre-existentes com conteudo alheio movidas pro lado, dono = Admins,
+         appsettings.json so SYSTEM/Admins
       E2. reinstalacao: override editado preservando Blacklist/Whitelist, token novo
       F. override ilegivel -> nao sobrescreve, RESULT: OK com aviso
       H. Uninstall: servicos e regras IPBanTest_* removidos, pastas mantidas, idempotente
@@ -113,6 +115,19 @@ function Test-NoUserWrite([string]$dir) {
         (([int]$_.FileSystemRights) -band $writeMask)
     })
     return ($userWrite.Count -eq 0)
+}
+
+$adminSid = "S-1-5-32-544"
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+function Get-OwnerSid([string]$p) { return (Get-Acl -LiteralPath $p).GetOwner([Security.Principal.SecurityIdentifier]).Value }
+# Arquivo com token: heranca cortada e so SYSTEM/Administradores no DACL
+function Test-SecretAcl([string]$p) {
+    $acl = Get-Acl -LiteralPath $p
+    $sids = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value })
+    return [bool]($acl.AreAccessRulesProtected -and $sids.Count -gt 0 -and @($sids | Where-Object { $_ -notin @("S-1-5-18", $adminSid) }).Count -eq 0)
+}
+function Test-DirHasSid([string]$p, [string]$sid) {
+    return [bool](@((Get-Acl -LiteralPath $p).GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq $sid }).Count)
 }
 
 # ---- helpers dos cenarios novos (E..I) ----
@@ -214,6 +229,13 @@ try {
     Write-Host "`n== A. caminho feliz ==" -ForegroundColor Cyan
     [void](New-TestEnv)
     $zip = New-Zip
+    # pasta/arquivo com dono = usuario comum e entrada explicita dele com escrita (o que
+    # sobra quando um usuario cria a pasta): instalacao existente nao move, so corrige
+    Set-Content "$ipbanDir\planted-owner.txt" "x"
+    & icacls.exe "$ipbanDir\planted-owner.txt" /setowner "*$me" | Out-Null
+    & icacls.exe $ipbanDir /setowner "*$me" | Out-Null
+    & icacls.exe $ipbanDir /grant "*${me}:(OI)(CI)M" | Out-Null
+    $preOk = ((Get-OwnerSid $ipbanDir) -eq $me) -and (Test-DirHasSid $ipbanDir $me)
     & $installer @svcArgs -CompanionZipPath $zip -CompanionZipSha256 (Get-FileHash $zip).Hash -StabilitySeconds 10
     Check "A: saiu com 0" ($LASTEXITCODE -eq 0)
     Check "A: log termina em RESULT: OK" ((Get-LastResult) -match "RESULT: OK")
@@ -237,6 +259,11 @@ try {
         (([int]$_.FileSystemRights) -band $writeMask)
     })
     Check "A: pasta sem escrita pra Usuarios/Authenticated Users/Todos" ($userWrite.Count -eq 0)
+    Check "A: dono (pasta e arquivo) virou Administradores" ($preOk -and (Get-OwnerSid $ipbanDir) -eq $adminSid -and (Get-OwnerSid "$ipbanDir\planted-owner.txt") -eq $adminSid)
+    Check "A: entrada explicita do usuario removida da pasta" (-not (Test-DirHasSid $ipbanDir $me))
+    Check "A: instalacao existente nao move pasta pro lado" (-not (Get-ChildItem $root -Directory -Filter "*.preexisting-*") -and -not (Get-ChildItem $ipbanDir -Directory -Filter "*.preexisting-*"))
+    Check "A: appsettings.json do Companion so SYSTEM/Admins" (Test-SecretAcl "$compDir\appsettings.json")
+    Check "A: appsettings.json do backup so SYSTEM/Admins" (Test-SecretAcl ((Get-ChildItem $ipbanDir -Directory -Filter "_backup-companion-*" | Select-Object -First 1).FullName + "\appsettings.json"))
 
     $pidOld = (Get-CimInstance Win32_Service -Filter "Name='IPBanCompanionTest'").ProcessId
     Stop-Process -Id $pidOld -Force
@@ -282,6 +309,10 @@ try {
     # ---------------- E. instalacao do zero ----------------
     Write-Host "`n== E. instalacao do zero (powershell.exe 5.1) ==" -ForegroundColor Cyan
     New-FreshEnv
+    # pastas que "alguem" criou antes: conteudo alheio tem que ir pro lado
+    New-Item -ItemType Directory "$freshIpBan\sub", $freshComp -Force | Out-Null
+    Set-Content "$freshIpBan\version.dll" "plantado"
+    Set-Content "$freshComp\appsettings.json" '{ "CompanionAgent": { "CentralServerBaseUrl": "https://evil.invalid", "Evil": "1" } }'
     $tokA = "ipbm_TesteTokenA_" + [guid]::NewGuid().ToString("N")
     $a = New-FreshInstallArgs $tokA
     $rc = Invoke-Installer51 $a
@@ -303,6 +334,14 @@ try {
     Check "E: marcador de instalacao do zero removido no sucesso" (-not (Test-Path $freshMarker))
     Check "E: pastas novas sem escrita pra Usuarios" ((Test-NoUserWrite $freshIpBan) -and (Test-NoUserWrite $freshComp))
     Check "E: staging limpo" (-not (Get-ChildItem $freshIpBan -Directory -Filter "_staging-*"))
+    $asideIp = Get-ChildItem "$root\fresh" -Directory -Filter "ipban.preexisting-*" | Select-Object -First 1
+    $asideCo = Get-ChildItem "$root\fresh" -Directory -Filter "companion.preexisting-*" | Select-Object -First 1
+    Check "E: pasta IPBan pre-existente movida pro lado (plantado la, nao na nova)" ([bool]$asideIp -and (Test-Path "$($asideIp.FullName)\version.dll") -and -not (Test-Path "$freshIpBan\version.dll"))
+    Check "E: pasta Companion pre-existente movida pro lado (appsettings plantado ignorado)" ([bool]$asideCo -and
+        (Get-Content "$($asideCo.FullName)\appsettings.json" -Raw) -match "evil" -and (Get-Content "$freshComp\appsettings.json" -Raw) -notmatch "evil|Evil")
+    $owners = @(@(Get-Item $freshIpBan, $freshComp) + @(Get-ChildItem $freshIpBan, $freshComp -Recurse -Force) | ForEach-Object { Get-OwnerSid $_.FullName } | Select-Object -Unique)
+    Check "E: dono de tudo = Administradores/SYSTEM ($($owners -join ','))" (@($owners | Where-Object { $_ -notin @($adminSid, "S-1-5-18") }).Count -eq 0)
+    Check "E: appsettings.json so SYSTEM/Admins (Usuarios nao leem o token)" (Test-SecretAcl "$freshComp\appsettings.json")
 
     # ---------------- E2. reinstalacao ----------------
     Write-Host "`n== E2. reinstalacao (override preservado, token novo) ==" -ForegroundColor Cyan
@@ -323,6 +362,8 @@ try {
     Check "E2: IPBan nao reextraido (ja instalado)" ((Get-LogCount "pacote do IPBan extraido") -eq 1)
     Check "E2: Companion atualizado com backup" ([bool](Get-ChildItem $freshIpBan -Directory -Filter "_backup-companion-*"))
     Check "E2: servicos rodando" ((Test-SvcRunning "IPBanTest") -and (Test-SvcRunning "IPBanCompanionTest"))
+    Check "E2: appsettings.json reescrito continua so SYSTEM/Admins" (Test-SecretAcl "$freshComp\appsettings.json")
+    Check "E2: appsettings.json do backup so SYSTEM/Admins" (Test-SecretAcl ((Get-ChildItem $freshIpBan -Directory -Filter "_backup-companion-*" | Select-Object -First 1).FullName + "\appsettings.json"))
 
     # ---------------- F. override ilegivel ----------------
     Write-Host "`n== F. override ilegivel ==" -ForegroundColor Cyan
