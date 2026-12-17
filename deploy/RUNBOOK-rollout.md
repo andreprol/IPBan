@@ -157,6 +157,36 @@ Resultado 15/12/2026:
 - pfSense: ruleset das 10 lojas voltou a carregar 15/12 (Delirio 78ec8481 + correcao manual);
   NAT de RDP apagado nas lojas e das maquinas extintas do EC. So o EC publica RDP agora.
 
+## D5. Antes de trocar o RDPGuard (condicoes do Andre, 17/12/2026)
+
+Nenhum RDPGuard sai (KIONE-ESC, PAM-ESC, WIN-RS6C9BGDIJ5) antes destes 3 itens. Tudo em segundo
+plano (`run_powershell`), sem assumir a tela de ninguem.
+
+1. **Provar que o IPBan bane sozinho quem erra a senha no RDP** (Bruno, `ec.delirio.com.br:45625`).
+   O teste de 06/12 so provou ban/unban manual (1.2.3.4 via comando do central).
+   ```
+   $meuIp = (Invoke-RestMethod https://api.ipify.org)
+   .\dispatch-install-services.ps1 -Hostname "^Bruno$" -Action Bans -Ip $meuIp     # antes: "nao", auditoria Logon com Falha
+   ```
+   - No PC do Andre: `mstsc /v:ec.delirio.com.br:45625`, usuario inexistente (ex. `teste-ipban`),
+     senha errada 5 vezes. NAO usar senha certa: logon com sucesso derruba a sessao do Bruno.
+   - `-Action Bans -Ip $meuIp` de novo: esperado IP em `IPBan_Block_0`, linha "Banning" no log,
+     4625/140 do IP contados.
+   - `Test-NetConnection ec.delirio.com.br -Port 45625` -> esperado `TcpTestSucceeded: False`.
+   - `.\dispatch-install-services.ps1 -Hostname "^Bruno$" -Action Unban -Ip $meuIp` -> OK, e o
+     `Test-NetConnection` volta a `True`.
+   - Se o IP nao for banido: ler no Bans se ha 4625 do IP (sem 4625 = auditoria/NLA), se ha 4625
+     SEM IP na ultima hora (NLA nao registra a origem) e se o log mostra o IP como interno (pfSense
+     trocando a origem; `ProcessInternalIPAddresses=false` ignora).
+2. **Migrar os bans do RDPGuard**: `-Hostname "^<HOST>$" -Action RdpGuardProbe` nas 3 maquinas
+   mostra onde o RDPGuard guarda bans/whitelist (arquivos com contagem de IPv4, regras de firewall).
+   A exportacao para a lista da loja (Bloqueio de IPs do Delirio) vem depois, conforme o formato achado.
+3. **SERGIO x pasta na WIN-RS6C9BGDIJ5**:
+   `-Hostname "^WIN-RS6C9BGDIJ5$" -Action RdpGuardProbe -Ip <IP do SERGIO>` (192.168.17.205 pelo
+   alias do pfSense; conferir no inventario) -> linhas do RDPGuard com o IP e falhas 4625 de 30 dias
+   agrupadas por conta/motivo (ex.: 0xC000006A = senha errada, credencial salva velha no SERGIO).
+   O IPBan nao baniria o SERGIO (`ProcessInternalIPAddresses=false`), mas a causa tem que ser achada.
+
 ## E. Bruno primeiro
 
 FEITO 15/12/2026 10:46: token mantido, override false/false imposto (antes estava ausente =

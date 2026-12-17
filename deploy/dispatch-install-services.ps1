@@ -90,6 +90,22 @@
                  fora: maquinas com RDPGuard e disco C: < 1 GB). Resumo no fim.
                  Maquina do EC com RDP que nao da pra verificar deste PC fica FORA do FirewallOn.
                  Ex.: -All -Action Rollout -ExcludeHostname 'BOH|^TERM'  ou  -Location gavea.
+      Bans       so leitura, so -Hostname: IPs banidos pelo IPBan (regras IPBan_Block_*),
+                 regras IPBan_* com contagem, ban.txt/unban.txt pendentes, auditoria de falha de
+                 logon (auditpol) e linhas recentes do logfile.txt. Com -Ip: em qual regra o IP
+                 esta, linhas do log com o IP, falhas 4625 (24h) e eventos RdpCoreTS 140 do IP,
+                 e 4625 sem IP na ultima hora (NLA que nao registra origem).
+                 Sem -Ip: os 5 IPs com mais falhas 4625 nas ultimas 24h.
+      Unban      so -Hostname, -Ip obrigatorio: grava o IP no unban.txt do IPBan (mecanismo
+                 do proprio IPBan) se ele estiver numa regra IPBan_Block_*, e espera ate ~20s
+                 ele sair da regra. IP da lista da loja (GlobalBlacklist) NAO sai por aqui:
+                 vem do Bloqueio de IPs do Delirio.
+      RdpGuardProbe  so leitura: servico/versao do RDPGuard, arquivos das pastas dele
+                 (tamanho, data, quantos IPv4 distintos cada arquivo de texto tem), regras de
+                 firewall com "RdpGuard" (quantos enderecos), nomes de valores do registro.
+                 Com -Ip: linhas dos logs do RDPGuard com o IP e falhas 4625 do IP nos
+                 ultimos 30 dias agrupadas por conta/motivo/tipo de logon. Nada e alterado.
+    -Ip <IPv4|IPv6>: alvo de Bans/Unban/RdpGuardProbe.
     -SkipInstalled (Install): nao reinstala quem ja tem token e servicos rodando.
     -ExcludeHostname <regex>: tira da selecao (ex.: 'BOH|^TERM' deixa Aloha de fora).
 
@@ -117,7 +133,10 @@ param(
     [Parameter(Mandatory, ParameterSetName = "Hostname")][string]$Hostname,
     [Parameter(Mandatory, ParameterSetName = "Location")][string]$Location,
     [Parameter(Mandatory, ParameterSetName = "All")][switch]$All,
-    [ValidateSet("Inventory", "Install", "Status", "Uninstall", "SetCentralUrl", "FirewallOn", "FirewallRollback", "KasperskyProbe", "KasperskyWscClean", "Rollout")][string]$Action = "Install",
+    [ValidateSet("Inventory", "Install", "Status", "Uninstall", "SetCentralUrl", "FirewallOn", "FirewallRollback", "KasperskyProbe", "KasperskyWscClean", "Rollout", "Bans", "Unban", "RdpGuardProbe")][string]$Action = "Install",
+    # Bans/Unban/RdpGuardProbe: IP a procurar (Unban: obrigatorio). Validado e normalizado
+    # antes de entrar no script remoto.
+    [string]$Ip,
     # Regex: hostnames que saem da selecao (vale para qualquer acao)
     [string]$ExcludeHostname,
     [switch]$BohFirst,
@@ -195,8 +214,23 @@ function Write-Section([string]$t) { Write-Host ""; Write-Host "== $t ==" -Foreg
 # ---------------------------------------------------------------------------
 # 0. Parametros
 if ($PSCmdlet.ParameterSetName -ne "Hostname" -and -not $PSBoundParameters.ContainsKey("Action")) {
-    throw "com -Location/-All informe -Action explicitamente (Inventory, Install, Status, Uninstall, SetCentralUrl, FirewallOn, FirewallRollback, KasperskyProbe, KasperskyWscClean, Rollout)"
+    throw "com -Location/-All informe -Action explicitamente (Inventory, Install, Status, Uninstall, SetCentralUrl, FirewallOn, FirewallRollback, KasperskyProbe, KasperskyWscClean, Rollout, Bans, Unban, RdpGuardProbe)"
 }
+# -Ip: so endereco unico (sem CIDR/nome); o texto normalizado e o que vai pro script remoto.
+if ($Ip) {
+    $ipObj = $null
+    $Ip = $Ip.Trim()
+    # TryParse aceita "1.2.3" (vira 1.2.0.3) e le "010" como octal: IPv4 tem que voltar
+    # identico do ToString(); IPv6 sem escopo (%12 nunca casaria nas regras/eventos)
+    if ($Ip -match '[/\s%]' -or -not [Net.IPAddress]::TryParse($Ip, [ref]$ipObj) -or
+        ($ipObj.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork -and $ipObj.ToString() -ne $Ip)) {
+        throw "-Ip '$Ip' nao e um endereco IPv4/IPv6 unico"
+    }
+    $Ip = $ipObj.ToString()
+    if ($Action -notin @("Bans", "Unban", "RdpGuardProbe")) { throw "-Ip so vale com -Action Bans, Unban ou RdpGuardProbe" }
+}
+if ($Action -in @("Bans", "Unban") -and $PSCmdlet.ParameterSetName -ne "Hostname") { throw "-Action $Action so com -Hostname (1 maquina)" }
+if ($Action -eq "Unban" -and -not $Ip) { throw "-Ip obrigatorio com -Action Unban" }
 if ($MachinesJsonPath -and -not $DryRun) { throw "-MachinesJsonPath so vale com -DryRun (ids falsos nunca vao pra API)" }
 if ($Action -eq "SetCentralUrl" -and -not $CentralUrl) { throw "-CentralUrl obrigatorio com -Action SetCentralUrl" }
 # Lote: -Max explicito vale sempre; sem ele, 3 em Install/Uninstall (download
@@ -504,6 +538,20 @@ if ($DryRun) {
             Write-Host "     le root/SecurityCenter2 FirewallProduct com 'Kaspersky' (AntiVirusProduct nao); exe existe ou sem caminho -> mantem"
             Write-Host "     exe nao existe -> grava wsc-kaspersky-removido-<data>.json + reg export do Provider em C:\ProgramData\IPBanSaaS e Remove-CimInstance"
             Write-Host "     confere o que restou + firewall de terceiro (o mesmo teste do FirewallOn); depois rodar o FirewallOn"
+        }
+        "Bans" {
+            Write-Host "  run_powershell SO LEITURA -> regras IPBan_* (IPs banidos em IPBan_Block_*), ban.txt/unban.txt, auditpol, logfile.txt"
+            if ($Ip) { Write-Host "     com -Ip $Ip`: regra onde esta, linhas do log, 4625 (24h) e RdpCoreTS 140 do IP, 4625 sem IP (1h)" }
+            else { Write-Host "     sem -Ip: 5 IPs com mais falhas 4625 nas ultimas 24h" }
+        }
+        "Unban" {
+            Write-Host "  run_powershell -> se $Ip estiver numa regra IPBan_Block_*: grava em <pasta do IPBan>\unban.txt e espera ate ~20s sair da regra"
+            Write-Host "     IP na GlobalBlacklist (lista da loja) NAO sai por aqui; nao banido -> nada gravado"
+        }
+        "RdpGuardProbe" {
+            Write-Host "  por alvo (ate $Throttle em paralelo): run_powershell SO LEITURA -> servico/versao RDPGuard, arquivos das pastas (IPv4 distintos por arquivo),"
+            Write-Host "     regras de firewall 'RdpGuard', nomes de valores do registro"
+            if ($Ip) { Write-Host "     com -Ip $Ip`: linhas dos logs do RDPGuard e 4625 dos ultimos 30 dias agrupadas por conta/motivo/tipo" }
         }
         "FirewallOn" {
             Write-Host "  por alvo (ate $Throttle em paralelo): run_powershell ->"
@@ -1017,6 +1065,306 @@ if ($Action -eq "Status") {
     if ($warn.Count -gt 0) { Write-Host "override fora do imposto (handler/internas != false): $(($warn | ForEach-Object { $_.Hostname }) -join ', ')" -ForegroundColor Red }
     $late = @($rows | Where-Object { $_.Central -match "ATRASADO|sem cadastro" })
     if ($late.Count -gt 0) { Write-Host "central: heartbeat atrasado ou sem cadastro: $(($late | ForEach-Object { $_.Hostname }) -join ', ')" -ForegroundColor Yellow }
+    Show-Pending
+    return
+}
+
+# --- Bans / Unban / RdpGuardProbe (17/12/2026) -----------------------------------
+# Pre-condicoes do Andre para trocar o RDPGuard pelo IPBan: (1) provar que o IPBan bane
+# sozinho quem erra a senha no RDP (Bans antes/depois + Unban no fim do teste);
+# (2) migrar os IPs banidos no RDPGuard; (3) entender por que o SERGIO so acessa a pasta
+# da WIN-RS6C9BGDIJ5 com o IP na whitelist do RDPGuard. Tudo em segundo plano, sem tela.
+# Trechos comuns: IP alvo (ja validado/normalizado) e regex que nao casa dentro de outro
+# IP (1.2.3.4 nao pega 11.2.3.45). Regra do IPBan guarda o host como /32 ou /255.255.255.255.
+$IpCommon = @'
+$ip = "__IP__"
+$ipRx = $null
+if ($ip) {
+    $e = [regex]::Escape($ip)
+    if ($ip -match ':') { $ipRx = "(?<![0-9A-Fa-f:])$e(?![0-9A-Fa-f:])" } else { $ipRx = "(?<![\d.])$e(?!\d|\.\d)" }
+}
+function Get-Cut([string]$s, [int]$n = 220) { if ($s.Length -gt $n) { $s.Substring(0, $n) + "..." } else { $s } }
+function Get-HostAddr([string]$a) { $a -replace '/(32|128|255\.255\.255\.255)$', '' }
+# 4625: [5] conta [6] dominio [7] status [9] substatus [10] tipo de logon [13] estacao [18] processo [19] IP
+function Format-4625($ev) {
+    $p = $ev.Properties
+    # sub 0xC0000064 = conta inexistente: e onde aparece senha digitada no campo usuario -> mascara
+    $acct = "$($p[5].Value)"
+    if (("{0:X8}" -f $p[9].Value) -eq "C0000064") { $acct = "<inexistente len=$($acct.Length)>" }
+    "conta={0}\{1} status=0x{2:X8} sub=0x{3:X8} tipo={4} estacao={5} proc={6}" -f $p[6].Value, $acct, $p[7].Value, $p[9].Value, $p[10].Value, $p[13].Value, ("$($p[18].Value)" -replace '^.*\\', '')
+}
+'@
+function Get-IpScript([string]$body) { return ($IpCommon + "`n" + $body).Replace("__IP__", "$Ip") }
+
+if ($Action -eq "Bans") {
+    $bansRemote = Get-IpScript @'
+$ErrorActionPreference = "SilentlyContinue"
+$r = [ordered]@{ etapa = "inicio"; ipIn = @() }
+function Out-Ban { "BANS " + ($r | ConvertTo-Json -Compress -Depth 4) }
+$dir = "C:\IPBan"
+$svc = Get-CimInstance Win32_Service -Filter "Name='IPBan'"
+if ($svc) {
+    $r.ipban = "$($svc.State)/$($svc.StartMode)"
+    $exe = $svc.PathName -replace '^"([^"]+)".*$', '$1'
+    if ($exe) { $dir = Split-Path $exe }
+} else { $r.ipban = "servico ausente" }
+$r.dir = $dir
+$r.etapa = "regras"; Out-Ban
+$rules = @(); $blocked = New-Object System.Collections.Generic.List[string]; $ipIn = @()
+foreach ($fr in @(Get-NetFirewallRule -DisplayName "IPBan_*")) {
+    $addrs = @(($fr | Get-NetFirewallAddressFilter).RemoteAddress | ForEach-Object { Get-HostAddr "$_" })
+    $rules += "{0}={1} ({2} {3} {4})" -f $fr.DisplayName, $addrs.Count, $fr.Direction, $fr.Action, $(if ("$($fr.Enabled)" -eq "True") { "ativa" } else { "DESATIVADA" })
+    if ($fr.DisplayName -like "IPBan_Block_*") { foreach ($a in $addrs) { $blocked.Add($a) } }
+    if ($ip -and ($addrs -contains $ip)) { $ipIn += $fr.DisplayName }
+}
+$r.rules = $rules
+$r.blockedCount = $blocked.Count
+$r.blocked = @($blocked | Select-Object -First 40)
+$r.ipIn = $ipIn
+foreach ($f in "ban", "unban") {
+    $fp = Join-Path $dir "$f.txt"
+    $r["${f}Txt"] = $(if (Test-Path -LiteralPath $fp) { "{0} linha(s)" -f @(Get-Content -LiteralPath $fp | Where-Object { "$_".Trim() }).Count } else { "nao existe" })
+}
+# Auditoria "Logon" (GUID, independe do idioma): sem Falha o Windows nao gera 4625
+$ap = @(auditpol /get /subcategory:"{0CCE9215-69AE-11D9-BED3-505054503030}" 2>$null | Where-Object { "$_".Trim() }) | Select-Object -Last 1
+$r.auditLogon = Get-Cut ("$ap".Trim() -replace '\s{2,}', ' | ')
+$r.etapa = "log"; Out-Ban
+$lf = Join-Path $dir "logfile.txt"
+if (Test-Path -LiteralPath $lf) {
+    $tail = @(Get-Content -LiteralPath $lf -Tail 4000)
+    if ($tail.Count -eq 0) { $r.log = @("logfile.txt existe mas nao foi lido (vazio ou travado)") }
+    else {
+        $pat = if ($ipRx) { $ipRx } else { 'ban|login fail|failed login' }
+        $r.log = @($tail | Where-Object { $_ -match $pat } | Select-Object -Last 15 | ForEach-Object { Get-Cut "$_" })
+    }
+} else { $r.log = @("logfile.txt nao existe em $dir") }
+$r.etapa = "eventos"; Out-Ban
+$day = "TimeCreated[timediff(@SystemTime) <= 86400000]"
+if ($ip) {
+    $ev = @(Get-WinEvent -LogName Security -FilterXPath "*[System[(EventID=4625) and $day]] and *[EventData[Data[@Name='IpAddress']='$ip']]" -MaxEvents 500)
+    $r.f4625 = $ev.Count
+    $r.f4625Ult = @($ev | Select-Object -First 3 | ForEach-Object { "{0:dd/MM HH:mm:ss} {1}" -f $_.TimeCreated, (Format-4625 $_) })
+    $r.f4625SemIp1h = @(Get-WinEvent -LogName Security -FilterXPath "*[System[(EventID=4625) and TimeCreated[timediff(@SystemTime) <= 3600000]]] and *[EventData[Data[@Name='IpAddress']='-']]" -MaxEvents 500).Count
+    # Compara os dados do evento (nao o Message: renderizar 300 mensagens come o limite de 30s)
+    $e140 = @(Get-WinEvent -FilterHashtable @{ LogName = "Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational"; Id = 140; StartTime = (Get-Date).AddHours(-24) } -MaxEvents 300 |
+        Where-Object { @($_.Properties | Where-Object { "$($_.Value)" -eq $ip }).Count })
+    $r.rdp140 = $e140.Count
+    $r.rdp140Ult = $(if ($e140.Count) { "{0:dd/MM HH:mm:ss}" -f $e140[0].TimeCreated } else { "" })
+} else {
+    $ev = @(Get-WinEvent -LogName Security -FilterXPath "*[System[(EventID=4625) and $day]]" -MaxEvents 1500)
+    $r.f4625Total = $ev.Count
+    $r.top = @($ev | ForEach-Object { "$($_.Properties[19].Value)" } | Group-Object | Sort-Object Count -Descending | Select-Object -First 5 | ForEach-Object { "{0}={1}" -f $_.Name, $_.Count })
+}
+$r.etapa = "fim"; Out-Ban
+'@
+    $t = $targets[0]
+    $r = (Invoke-RemoteMany @($t) $bansRemote 1)[$t.Id]
+    $j = Get-TaggedJson $r.Output "BANS"
+    if (-not $j) {
+        Write-Host "[$($t.Hostname)] sem linha BANS: $($r.Error)" -ForegroundColor Yellow
+        if ($r.Output) { Write-Host $r.Output }
+        if ($r.NoResponse) { [void]$pending.Add([pscustomobject]@{ M = $t; Why = $r.Error }) }
+        Show-Pending; return
+    }
+    Write-Section "IPBan em $($t.Hostname) (servico $($j.ipban), pasta $($j.dir))"
+    Write-Host "  regras IPBan_*: $(if (@($j.rules).Count) { @($j.rules) -join '; ' } else { 'nenhuma' })"
+    Write-Host "  banidos (IPBan_Block_*): $($j.blockedCount)$(if ($j.blockedCount) { ' -- ' + (@($j.blocked) -join ', ') })"
+    Write-Host "  ban.txt: $($j.banTxt) | unban.txt: $($j.unbanTxt)"
+    Write-Host "  auditoria Logon: $($j.auditLogon)" -ForegroundColor $(if ("$($j.auditLogon)" -match 'Fail|Falha') { "Gray" } else { "Yellow" })
+    if ($Ip) {
+        $ipIn = @(@($j.ipIn) | Where-Object { $_ })
+        $inBlock = @($ipIn | Where-Object { $_ -like "IPBan_Block_*" })
+        $txt = if ($ipIn.Count) { "SIM: $($ipIn -join ', ')" } elseif ($j.etapa -eq "inicio") { "? (parou antes de ler as regras)" } else { "nao" }
+        Write-Host "  $Ip esta em regra do IPBan? $txt" -ForegroundColor $(if ($inBlock.Count) { "Green" } else { "White" })
+        Write-Host "  4625 (falha de logon) do IP nas ultimas 24h: $($j.f4625)"
+        @($j.f4625Ult) | Where-Object { $_ } | ForEach-Object { Write-Host "     $_" }
+        Write-Host "  RdpCoreTS 140 (senha errada no RDP) do IP nas ultimas 24h: $($j.rdp140) $(if ($j.rdp140Ult) { "(ultimo $($j.rdp140Ult))" })"
+        Write-Host "  4625 SEM IP na ultima hora (NLA sem origem): $($j.f4625SemIp1h)"
+    } else {
+        Write-Host "  4625 nas ultimas 24h: $($j.f4625Total) | por IP: $(@($j.top) -join ', ')"
+    }
+    Write-Host "  logfile.txt ($(if ($Ip) { "linhas com $Ip" } else { 'ban/falha de login' }), ate 15):"
+    @($j.log) | ForEach-Object { Write-Host "     $_" -ForegroundColor DarkGray }
+    if ($j.etapa -ne "fim") { Write-Host "  PARCIAL: parou na etapa '$($j.etapa)' (canal mata o PowerShell aos 30s)" -ForegroundColor Yellow }
+    Show-Pending
+    return
+}
+
+if ($Action -eq "Unban") {
+    $unbanRemote = Get-IpScript @'
+$ErrorActionPreference = "SilentlyContinue"
+$r = [ordered]@{ ok = $false; etapa = "inicio" }
+# Relogio desde o inicio: o canal mata o PowerShell aos 30s (inicio do PS + leituras de regra contam)
+$t0 = [Diagnostics.Stopwatch]::StartNew()
+function Out-Unb { "UNB " + ($r | ConvertTo-Json -Compress -Depth 4) }
+function Get-RulesWithIp([string]$like) {
+    @(Get-NetFirewallRule -DisplayName $like | Where-Object {
+        @(($_ | Get-NetFirewallAddressFilter).RemoteAddress | ForEach-Object { Get-HostAddr "$_" }) -contains $ip
+    } | ForEach-Object { $_.DisplayName })
+}
+try {
+    $svc = Get-CimInstance Win32_Service -Filter "Name='IPBan'"
+    if (-not $svc) { throw "servico IPBan nao existe" }
+    if ($svc.State -ne "Running") { throw "servico IPBan esta $($svc.State): ninguem processaria o unban.txt" }
+    $dir = Split-Path ($svc.PathName -replace '^"([^"]+)".*$', '$1')
+    $r.global = @(Get-RulesWithIp "IPBan_GlobalBlacklist*")
+    $blk = @(Get-RulesWithIp "IPBan_Block_*")
+    $r.antes = $blk
+    if ($blk.Count -eq 0) { $r.ok = $true; $r.etapa = "nao banido (nada gravado)" }
+    else {
+        # Mesmo mecanismo do Companion (comando unban): IPBan le unban.txt da pasta dele
+        $uf = Join-Path $dir "unban.txt"
+        $old = ""
+        if (Test-Path -LiteralPath $uf) { $old = [IO.File]::ReadAllText($uf) }
+        if (@($old -split "`r?`n" | ForEach-Object { $_.Trim() }) -notcontains $ip) {
+            $pre = if ($old -and -not $old.EndsWith("`n")) { "`r`n" } else { "" }
+            [IO.File]::AppendAllText($uf, "$pre$ip`r`n")
+        }
+        $r.etapa = "gravado em $uf"; Out-Unb
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        do { Start-Sleep -Seconds 2; $now = @(Get-RulesWithIp "IPBan_Block_*") } while ($now.Count -gt 0 -and $t0.Elapsed.TotalSeconds -lt 20)
+        $r.depois = $now
+        $r.esperou = [int]$sw.Elapsed.TotalSeconds
+        $r.ok = ($now.Count -eq 0)
+        $r.etapa = "fim"
+    }
+} catch { $r.erro = "$($_.Exception.Message)" }
+Out-Unb
+'@
+    $t = $targets[0]
+    Write-DecisionLog "pedido de desbanir $Ip no IPBan (unban.txt)"
+    $r = (Invoke-RemoteMany @($t) $unbanRemote 1)[$t.Id]
+    $j = Get-TaggedJson $r.Output "UNB"
+    $res = if (-not $j) { "sem resposta" } elseif ($j.erro) { "erro: $($j.erro)" } elseif (-not @(@($j.antes) | Where-Object { $_ }).Count) { "nada gravado (nao banido)" } elseif ($j.ok) { "desbanido" } else { "gravado, sem confirmacao" }
+    Add-Content -Path (Join-Path $PSScriptRoot "..\.claude\decision.log") -Value "[$(Get-Date -Format 'yyyy-MM-dd HH:mm')] MEDIUM | Unban $Ip em $($t.Hostname) | resultado: $res"
+    if (-not $j) {
+        Write-Host "[$($t.Hostname)] sem linha UNB: $($r.Error) -- conferir com -Action Bans -Ip $Ip" -ForegroundColor Yellow
+        if ($r.Output) { Write-Host $r.Output }
+        if ($r.NoResponse) { [void]$pending.Add([pscustomobject]@{ M = $t; Why = $r.Error }) }
+        Show-Pending; return
+    }
+    Write-Section "Unban $Ip em $($t.Hostname)"
+    if ($j.erro) { Write-Host "  ERRO: $($j.erro)" -ForegroundColor Red }
+    elseif (-not @(@($j.antes) | Where-Object { $_ }).Count) { Write-Host "  $Ip nao estava em regra IPBan_Block_* -- nada gravado" }
+    elseif ($j.ok) { Write-Host "  OK: saiu de $(@($j.antes) -join ', ') em ~$($j.esperou)s" -ForegroundColor Green }
+    elseif ($j.etapa -eq "fim") { Write-Host "  pedido gravado, mas ainda em $(@($j.depois) -join ', ') apos $($j.esperou)s -- conferir em 1 min com -Action Bans -Ip $Ip" -ForegroundColor Yellow }
+    else { Write-Host "  parou na etapa '$($j.etapa)' -- conferir em 1 min com -Action Bans -Ip $Ip" -ForegroundColor Yellow }
+    if (@($j.global).Count) { Write-Host "  ATENCAO: $Ip esta tambem em $(@($j.global) -join ', ') (lista da loja, Bloqueio de IPs do Delirio) -- unban local nao tira" -ForegroundColor Yellow }
+    Show-Pending
+    return
+}
+
+if ($Action -eq "RdpGuardProbe") {
+    $rgRemote = Get-IpScript @'
+$ErrorActionPreference = "SilentlyContinue"
+$r = [ordered]@{ etapa = "inicio" }
+function Out-Rg { "RDPG " + ($r | ConvertTo-Json -Compress -Depth 4) }
+$svcs = @(Get-CimInstance Win32_Service -Filter "Name LIKE '%rdpguard%' OR DisplayName LIKE '%rdpguard%' OR PathName LIKE '%rdpguard%'" -OperationTimeoutSec 8)
+$r.svcs = @($svcs | ForEach-Object { "{0}[{1}/{2}]" -f $_.Name, $_.State, $_.StartMode })
+$dirs = New-Object System.Collections.Generic.List[string]
+foreach ($s in $svcs) {
+    $exe = $s.PathName -replace '^"([^"]+)".*$', '$1' -replace '\s+-.*$', ''
+    if ($exe -and (Test-Path -LiteralPath $exe)) {
+        $r.versao = "$((Get-Item -LiteralPath $exe).VersionInfo.FileVersion) ($exe)"
+        $dirs.Add((Split-Path $exe))
+    }
+}
+foreach ($d in "$env:ProgramFiles\RdpGuard", "${env:ProgramFiles(x86)}\RdpGuard", "$env:ProgramData\RdpGuard") { if (Test-Path -LiteralPath $d) { $dirs.Add($d) } }
+$dirs = @($dirs | Sort-Object -Unique)
+$r.dirs = $dirs
+$r.etapa = "arquivos"; Out-Rg
+$v4 = '(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![\d.])'
+$files = @(); $textFiles = @()
+foreach ($d in $dirs) {
+    foreach ($f in @(Get-ChildItem -LiteralPath $d -Recurse -File -Depth 2 | Where-Object { $_.Extension -notmatch '^\.(exe|dll|pdb|chm|ico|png|manifest|sys|cat|inf)$' })) {
+        $info = "{0} {1:N0}KB {2:dd/MM/yyyy HH:mm}" -f $f.FullName, ($f.Length / 1KB), $f.LastWriteTime
+        if ($f.Length -le 4MB -and $f.Extension -match '^(\.(txt|log|xml|ini|config|json|csv|dat|cfg))?$') {
+            $textFiles += $f
+            # Get-Content abre com FileShare.ReadWrite (log aberto pelo RDPGuard); $txt zerado
+            # antes: com SilentlyContinue, falha deixaria o valor do arquivo anterior
+            $txt = $null
+            $txt = Get-Content -LiteralPath $f.FullName -Raw
+            if ($null -eq $txt) { $info += " ipv4=?(nao lido)" }
+            else { $info += " ipv4=" + @([regex]::Matches($txt, $v4) | ForEach-Object { $_.Value } | Sort-Object -Unique).Count }
+        }
+        $files += $info
+    }
+}
+$r.files = @($files | Select-Object -First 40)
+$r.filesTotal = $files.Count
+$r.etapa = "firewall"; Out-Rg
+$r.fw = @(Get-NetFirewallRule | Where-Object { "$($_.DisplayName) $($_.Group) $($_.Description)" -match 'rdp\s*guard' } | Select-Object -First 15 | ForEach-Object {
+    $a = @(($_ | Get-NetFirewallAddressFilter).RemoteAddress)
+    "{0}: {1}/{2} {3} {4} endereco(s) [{5}]" -f $_.DisplayName, $_.Direction, $_.Action, $(if ("$($_.Enabled)" -eq "True") { "ativa" } else { "desativada" }), $a.Count, (($a | Select-Object -First 3) -join ",")
+})
+$r.etapa = "registro"; Out-Rg
+# So NOMES de valores (o registro pode guardar licenca)
+$reg = @()
+foreach ($root in "HKLM:\SOFTWARE", "HKLM:\SOFTWARE\WOW6432Node") {
+    foreach ($k in @(Get-ChildItem $root; Get-ChildItem "$root\*") | Where-Object { $_.PSChildName -match 'rdp\s*guard' } | Select-Object -First 4) {
+        $reg += Get-Cut ("{0}: valores={1}; subchaves={2}" -f $k.Name, (@($k.GetValueNames()) -join ","), (@($k.GetSubKeyNames()) -join ","))
+    }
+}
+$r.reg = $reg
+if ($ip) {
+    $r.etapa = "logs"; Out-Rg
+    $hits = @(); $lines = @()
+    # So .log/.txt: linha de .xml/.ini pode trazer licenca/e-mail junto do IP
+    foreach ($f in @($textFiles | Where-Object { $_.Extension -match '^\.(log|txt)$' })) {
+        $m = @(Get-Content -LiteralPath $f.FullName -Tail 5000 | Where-Object { $_ -match $ipRx })
+        if ($m.Count) { $hits += "{0}: {1} linha(s)" -f $f.Name, $m.Count; $lines += @($m | Select-Object -Last 8 | ForEach-Object { Get-Cut ("[{0}] {1}" -f $f.Name, $_) }) }
+    }
+    $r.ipArquivos = $hits
+    $r.ipLinhas = @($lines | Select-Object -Last 20)
+    $r.etapa = "eventos"; Out-Rg
+    $old = Get-WinEvent -LogName Security -MaxEvents 1 -Oldest
+    $r.securityDesde = $(if ($old) { "{0:dd/MM/yyyy HH:mm}" -f $old.TimeCreated } else { "?" })
+    $month = "TimeCreated[timediff(@SystemTime) <= 2592000000]"
+    $ev = @(Get-WinEvent -LogName Security -FilterXPath "*[System[(EventID=4625) and $month]] and *[EventData[Data[@Name='IpAddress']='$ip']]" -MaxEvents 3000)
+    $r.f4625 = $ev.Count
+    if ($ev.Count) {
+        $r.f4625Periodo = "{0:dd/MM HH:mm} a {1:dd/MM HH:mm}" -f $ev[-1].TimeCreated, $ev[0].TimeCreated
+        $r.f4625Grupos = @($ev | Group-Object { Format-4625 $_ } | Sort-Object Count -Descending | Select-Object -First 8 |
+            ForEach-Object { "{0}x {1} (ultima {2:dd/MM HH:mm})" -f $_.Count, $_.Name, $_.Group[0].TimeCreated })
+    }
+    $r.etapa = "eventos4624"; Out-Rg
+    # Logon com sucesso do mesmo IP: com qual conta ele entra quando funciona
+    $ok = @(Get-WinEvent -LogName Security -FilterXPath "*[System[(EventID=4624) and $month]] and *[EventData[Data[@Name='IpAddress']='$ip']]" -MaxEvents 2000)
+    $r.s4624 = $ok.Count
+    $r.s4624Contas = @($ok | Group-Object { "{0}\{1} tipo={2}" -f $_.Properties[6].Value, $_.Properties[5].Value, $_.Properties[8].Value } | Sort-Object Count -Descending | Select-Object -First 4 |
+        ForEach-Object { "{0}x {1} (ultima {2:dd/MM HH:mm})" -f $_.Count, $_.Name, $_.Group[0].TimeCreated })
+}
+$r.etapa = "fim"; Out-Rg
+'@
+    $res = Invoke-RemoteMany $targets $rgRemote $Throttle
+    foreach ($t in $targets) {
+        $r = $res[$t.Id]
+        $j = Get-TaggedJson $r.Output "RDPG"
+        if (-not $j) {
+            [void]$pending.Add([pscustomobject]@{ M = $t; Why = $(if ($r.Error) { $r.Error } else { "saida sem linha RDPG" }) })
+            continue
+        }
+        if (-not @($j.svcs).Count -and -not @($j.dirs).Count -and -not @($j.fw).Count -and -not $Ip) { Write-Host "[$($t.Hostname)] sem RDPGuard" -ForegroundColor DarkGray; continue }
+        Write-Section "RDPGuard em $($t.Hostname) (loja $($t.StoreKey))"
+        Write-Host "  servico : $(if (@($j.svcs).Count) { @($j.svcs) -join '; ' } else { 'nenhum' })   versao: $($j.versao)"
+        Write-Host "  pastas  : $(@($j.dirs) -join '; ')"
+        Write-Host "  arquivos ($($j.filesTotal), ate 40):"
+        @($j.files) | ForEach-Object { Write-Host "     $_" }
+        Write-Host "  firewall: $(if (@($j.fw).Count) { '' } else { 'nenhuma regra com RdpGuard' })"
+        @($j.fw) | ForEach-Object { Write-Host "     $_" }
+        Write-Host "  registro: $(if (@($j.reg).Count) { '' } else { 'nada' })"
+        @($j.reg) | ForEach-Object { Write-Host "     $_" }
+        if ($Ip) {
+            Write-Host "  $Ip nos arquivos do RDPGuard: $(if (@($j.ipArquivos).Count) { @($j.ipArquivos) -join '; ' } else { 'nenhum' })" -ForegroundColor White
+            @($j.ipLinhas) | ForEach-Object { Write-Host "     $_" -ForegroundColor DarkGray }
+            Write-Host "  log Security cobre desde $($j.securityDesde)"
+            Write-Host "  4625 (falha de logon) do IP em 30 dias: $($j.f4625) $(if ($j.f4625Periodo) { "($($j.f4625Periodo))" })" -ForegroundColor White
+            @($j.f4625Grupos) | ForEach-Object { Write-Host "     $_" }
+            Write-Host "  4624 (logon ok) do IP em 30 dias: $($j.s4624)" -ForegroundColor White
+            @($j.s4624Contas) | ForEach-Object { Write-Host "     $_" }
+        }
+        if ($j.etapa -ne "fim") { Write-Host "  PARCIAL: parou na etapa '$($j.etapa)' (canal mata o PowerShell aos 30s)" -ForegroundColor Yellow }
+    }
     Show-Pending
     return
 }
